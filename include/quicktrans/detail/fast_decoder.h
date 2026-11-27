@@ -15,7 +15,7 @@
 
 static inline bool fd_xlat_address_supported(unsigned segment, unsigned addr_bytes)
 {
-#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+#if defined(CONFIG_SOFTMMU) || defined(QUICKTRANS_LATU_I386)
     return addr_bytes == 2 || addr_bytes == 4 || addr_bytes == 8;
 #else
     return !segment && (addr_bytes == 4 || addr_bytes == 8);

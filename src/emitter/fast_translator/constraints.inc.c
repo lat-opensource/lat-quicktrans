@@ -1092,9 +1092,6 @@ static bool fast_template_emit_constraints_ok(const FastTemplateFields *fields)
                ft_supported_lea_addr(fields->rex, fields->modrm,
                                      fields->sib);
     case FT_XCHG_RM8_R8:
-        if (ft_rex_w(fields)) {
-            return false;
-        }
         if (fields->modrm_mod == 3) {
             return true;
         }

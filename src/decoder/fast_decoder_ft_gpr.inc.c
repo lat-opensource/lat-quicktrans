@@ -100,31 +100,46 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
         }
         fd_ft_init_fields(&decoded->fields, kind, s, address, opcode0, 0,
                           dt_X86_INS_MOV);
+#ifdef QUICKTRANS_LATU_I386
+        decoded->fields.imm64 = addr_size == 2 ?
+                                fd_ft_read_u16(s->code + s->pos) :
+                                fd_ft_read_u32(s->code + s->pos);
+#else
         decoded->fields.imm64 = addr_size == 8 ?
                                 fd_ft_read_u64(s->code + s->pos) :
                                 addr_size == 4 ? fd_ft_read_u32(s->code + s->pos) :
                                 fd_ft_read_u16(s->code + s->pos);
+#endif
         decoded->fields.alu_width = width;
         s->pos += addr_size;
         return fd_ft_finish_match(decoded, s, kind, false);
     }
 
-    if (two_byte &&
+#ifdef QUICKTRANS_LATU_I386
+    /* The one-byte opcodes select ES, CS, SS or DS. 0x0f is the
+     * two-byte opcode escape, so POP CS has no encoding. */
+    bool legacy_seg = !two_byte && opcode0 < 0x20 && (opcode0 & 6) == 6;
+#else
+    const bool legacy_seg = false;
+#endif
+    if (legacy_seg || (two_byte &&
         (opcode1 == 0xa0 || opcode1 == 0xa1 ||
-         opcode1 == 0xa8 || opcode1 == 0xa9)) {
-        bool pop = (opcode1 & 1) != 0;
-        bool is_16 = s->prefix[2] == dt_X86_PREFIX_OPSIZE;
+         opcode1 == 0xa8 || opcode1 == 0xa9))) {
+        bool pop = ((legacy_seg ? opcode0 : opcode1) & 1) != 0;
+        bool is_16 = pop ? s->prefix[2] == dt_X86_PREFIX_OPSIZE :
+                           s->dflag == 16;
         FastTemplateKind kind;
 
-        if (s->prefix[0] || s->prefix[1] || s->prefix[3]) {
+        if (s->prefix[0] || s->prefix[1] ||
+            (s->prefix[3] && (pop || !s->mode))) {
             return FD_FT_REJECT;
         }
         kind = is_16 ? (pop ? FT_POP_SEG16 : FT_PUSH_SEG16) :
                        (pop ? FT_POP_SEG64 : FT_PUSH_SEG64);
         fd_ft_init_fields(&decoded->fields, kind, s, address, opcode0,
                           opcode1, pop ? dt_X86_INS_POP : dt_X86_INS_PUSH);
-        decoded->fields.reg = opcode1 >= 0xa8 ? FD_FT_SEG_GS :
-                                                FD_FT_SEG_FS;
+        decoded->fields.reg = legacy_seg ? opcode0 >> 3 :
+                              opcode1 >= 0xa8 ? FD_FT_SEG_GS : FD_FT_SEG_FS;
         return fd_ft_finish_match(decoded, s, kind, false);
     }
 
@@ -160,7 +175,7 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
     if (!two_byte && opcode0 == 0xc9) {
         fd_ft_init_fields(&decoded->fields, FT_LEAVE, s, address, opcode0,
                           0, dt_X86_INS_LEAVE);
-        decoded->fields.alu_width = s->prefix[2] == dt_X86_PREFIX_OPSIZE ?
+        decoded->fields.alu_width = s->dflag == 16 ?
             16 : s->mode ? 64 : 32;
         return fd_ft_finish_match(decoded, s, FT_LEAVE, false);
     }
@@ -358,7 +373,9 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
         return fd_ft_finish_match(decoded, s, kind, false);
     }
 
-    if (two_byte && opcode1 == 0x1f) {
+    if (two_byte && (opcode1 == 0x1f ||
+                     (opcode1 >= 0x1c && opcode1 <= 0x1e &&
+                      fd_opsize_hint_prefix(s)))) {
         fd_ft_init_fields(&decoded->fields, FT_NOP_MULTI, s, address,
                           opcode0, opcode1, dt_X86_INS_NOP);
         if (!fd_ft_read_modrm(s, &decoded->fields)) {
@@ -566,7 +583,7 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
                 kind = ext == 0 ? FT_INC_RM32 : FT_DEC_RM32;
             }
         } else if (opcode0 == 0xff && ext == 6) {
-            kind = s->prefix[2] == dt_X86_PREFIX_OPSIZE ? FT_PUSH_RM16 :
+            kind = s->dflag == 16 ? FT_PUSH_RM16 :
                                                            FT_PUSH_RM64;
         } else {
             return FD_FT_NO_MATCH;
@@ -575,8 +592,7 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
         decoded->fields.id = ext == 6 ? dt_X86_INS_PUSH :
                              ext == 0 ? dt_X86_INS_INC : dt_X86_INS_DEC;
         if (ext == 6) {
-            decoded->fields.alu_width =
-                s->prefix[2] == dt_X86_PREFIX_OPSIZE ? 16 : s->mode ? 64 : 32;
+            decoded->fields.alu_width = fd_push_width(s);
         }
         return fd_ft_finish_match(decoded, s, kind, false);
     }
@@ -754,6 +770,12 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
         return fd_ft_finish_match(decoded, s, kind, false);
     }
 
+#ifdef QUICKTRANS_LATU_I386
+    /* In legacy code 82 /r ib encodes the same byte ALU operations as 80. */
+    if (!two_byte && !s->mode && opcode0 == 0x82) {
+        opcode0 = 0x80;
+    }
+#endif
     if (!two_byte && (opcode0 == 0x80 || opcode0 == 0x81 ||
                       opcode0 == 0x83)) {
         FastTemplateKind kind;
@@ -1133,11 +1155,10 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
         if (ext != 6) {
             return FD_FT_NO_MATCH;
         }
-        kind = s->prefix[2] == dt_X86_PREFIX_OPSIZE ? FT_PUSH_RM16 :
+        kind = s->dflag == 16 ? FT_PUSH_RM16 :
                                                        FT_PUSH_RM64;
         decoded->fields.kind = kind;
-        decoded->fields.alu_width =
-            s->prefix[2] == dt_X86_PREFIX_OPSIZE ? 16 : s->mode ? 64 : 32;
+        decoded->fields.alu_width = fd_push_width(s);
         return fd_ft_finish_match(decoded, s, kind, false);
     }
 

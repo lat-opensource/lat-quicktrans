@@ -1095,6 +1095,18 @@ bool fast_template_fill_fields_from_info(const FastTemplateDesc *tmpl,
             fields->alu_form = alu_form;
         }
     }
+    if (tmpl->kind == FT_LEAVE) {
+        bool word = fields->prefix2 == dt_X86_PREFIX_OPSIZE &&
+                    !(info->x86.rex & 8);
+        bool mode64 = info->x86.addr_size == 8 ||
+                      (info->x86.addr_size == 4 &&
+                       info->x86.prefix[3] == dt_X86_PREFIX_ADDRSIZE);
+        fields->alu_width = word ? 16 : mode64 ? 64 : 32;
+    }
+    if (info->id == dt_X86_INS_PUSH && info->x86.op_count == 1 &&
+        tmpl->kind != FT_PUSH_SEG16 && tmpl->kind != FT_PUSH_SEG64) {
+        fields->alu_width = info->x86.operands[0].size * 8;
+    }
     if (fields->alu_op != FT_ALU_NONE ||
         tmpl->kind == FT_ALU_RM_R ||
         tmpl->kind == FT_ALU_R_RM ||

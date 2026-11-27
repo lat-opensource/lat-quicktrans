@@ -1912,6 +1912,7 @@ typedef enum dt_x86_insn {
 
 	dt_X86_INS_BNDMOV,
 	dt_X86_INS_CLDEMOTE,
+	dt_X86_INS_UMONITOR,
 	dt_X86_INS_ENDING, // mark the end of the list of insn
 } dt_x86_insn;
 

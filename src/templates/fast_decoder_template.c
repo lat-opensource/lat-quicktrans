@@ -4324,6 +4324,11 @@ const FastTemplateDesc *fast_template_find_decoded(
     uint8_t len = info->size;
     int rex = info->x86.rex ? info->x86.rex : -1;
     uint8_t opcode0 = info->x86.opcode[0];
+#ifdef QUICKTRANS_LATU_I386
+    if (opcode0 == 0x82) {
+        opcode0 = 0x80;
+    }
+#endif
     uint8_t opcode1 = info->x86.opcode[1];
     int modrm = info->x86.modrm;
     int sib = ft_ir1_sib_byte(info);
@@ -4408,6 +4413,12 @@ const FastTemplateDesc *fast_template_find_decoded(
             return &fast_templates[FT_HELPER_UD1];
         }
         return NULL;
+    case dt_X86_INS_UMONITOR:
+#ifdef QUICKTRANS_LATU
+        return &fast_templates[FT_HELPER_UD2];
+#else
+        return NULL;
+#endif
     case dt_X86_INS_UD2:
         return &fast_templates[FT_HELPER_UD2];
     case dt_X86_INS_RDTSC:
@@ -5041,7 +5052,7 @@ const FastTemplateDesc *fast_template_find_decoded(
         (ft_modrm_mod(modrm) == 3 ||
          ft_supported_base_disp_or_rip_addr(rex, modrm, sib) ||
          ft_supported_lea_addr(rex, modrm, sib))) {
-        return opsize ? &fast_templates[FT_PUSH_RM16] :
+        return info->x86.operands[0].size == 2 ? &fast_templates[FT_PUSH_RM16] :
                &fast_templates[FT_PUSH_RM64];
     }
     if (opcode0 == 0x8f && ((modrm >> 3) & 7) == 0 &&
@@ -6436,7 +6447,7 @@ const FastTemplateDesc *fast_template_find_decoded(
             return &fast_templates[FT_MOVQ_XMM_RM64];
         }
         if (info->x86.prefix[2] == 0x66 &&
-            opcode1 == 0xd6 &&
+            (opcode1 == 0xd6 || (opcode1 == 0x7e && rex >= 0 && (rex & 8))) &&
             ft_modrm_mod(modrm) != 3 &&
             (ft_supported_base_disp_or_rip_addr(rex, modrm, sib) ||
             ft_supported_lea_addr(rex, modrm, sib))) {
@@ -7492,7 +7503,7 @@ const FastTemplateDesc *fast_template_find_decoded(
         }
     }
     if (opcode0 == 0x68 && info->id == dt_X86_INS_PUSH) {
-        return info->x86.prefix[2] == dt_X86_PREFIX_OPSIZE ?
+        return info->x86.operands[0].size == 2 ?
                &fast_templates[FT_PUSH_IMM16] :
                &fast_templates[FT_PUSH_IMM32];
     }
@@ -7522,11 +7533,10 @@ const FastTemplateDesc *fast_template_find_decoded(
         return opcode0 == 0xe8 ? &fast_templates[FT_CALL_REL32] :
                                  &fast_templates[FT_JMP_REL32];
     }
-    if (opcode0 >= 0x50 && opcode0 <= 0x57 &&
-        len == (info->x86.rex ? 2 :
-                opsize ? 2 : 1)) {
-        return opsize ? &fast_templates[FT_PUSH_R16] :
-               &fast_templates[FT_PUSH_R64];
+    if (opcode0 >= 0x50 && opcode0 <= 0x57 && info->id == dt_X86_INS_PUSH &&
+        info->x86.prefix[0] != dt_X86_PREFIX_LOCK) {
+        return info->x86.operands[0].size == 2 ? &fast_templates[FT_PUSH_R16] :
+                                                 &fast_templates[FT_PUSH_R64];
     }
     if (opcode0 >= 0x58 && opcode0 <= 0x5f &&
         len == (info->x86.rex ? 2 :

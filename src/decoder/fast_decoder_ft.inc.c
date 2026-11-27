@@ -195,11 +195,17 @@ static bool fd_ft_read_modrm(FDState *s, FastTemplateFields *fields)
     rm = modrm & 7;
     base = rm;
 
-    if (s->aflag == 16 && mod != 1) {
-        if (mod == 2 || (mod == 0 && rm == 6)) {
-            if (s->code_size - s->pos < 2) {
-                return false;
-            }
+    if (s->aflag == 16 && mod != 3) {
+        fields->addr16 = true;
+#ifdef QUICKTRANS_LATU
+        fields->addr32 = true; /* Not RIP-relative. */
+#endif
+        if (mod == 1) {
+            int byte = fd_read_byte(s);
+            if (byte < 0) return false;
+            fields->disp = (int8_t)byte;
+        } else if (mod == 2 || rm == 6) {
+            if (s->pos + 2 > s->code_size) return false;
             fields->disp = (int16_t)fd_ft_read_u16(s->code + s->pos);
             s->pos += 2;
         }
@@ -329,15 +335,15 @@ static inline FastDecoderFTMatch fd_ft_try_hot_gpr(
 
     if (opcode0 >= 0x50 && opcode0 <= 0x5f) {
         bool pop = opcode0 >= 0x58;
-        FastTemplateKind kind = s->prefix[2] == dt_X86_PREFIX_OPSIZE ?
+        int width = pop ? (s->prefix[2] == dt_X86_PREFIX_OPSIZE ? 16 :
+                           s->mode ? 64 : 32) : fd_push_width(s);
+        FastTemplateKind kind = width == 16 ?
                                 (pop ? FT_POP_R16 : FT_PUSH_R16) :
                                 (pop ? FT_POP_R64 : FT_PUSH_R64);
 
         fd_ft_init_fields(&decoded->fields, kind, s, address, opcode0, 0,
                           pop ? dt_X86_INS_POP : dt_X86_INS_PUSH);
-        decoded->fields.alu_width =
-            s->prefix[2] == dt_X86_PREFIX_OPSIZE ? 16 :
-            s->mode ? 64 : 32;
+        decoded->fields.alu_width = width;
         decoded->fields.reg = (opcode0 & 7) | (s->rex_b ? 8 : 0);
         return fd_ft_finish_match(decoded, s, kind, false);
     }
@@ -523,8 +529,9 @@ static const uint8_t fd_ft_two_byte_extra_dispatch[256] = {
     [0x0d] = FD_FT_FAMILY_CONTROL,
     [0x18] = FD_FT_FAMILY_CONTROL,
     [0x1a ... 0x1b] = FD_FT_FAMILY_CONTROL,
-    [0x1c] = FD_FT_FAMILY_CONTROL,
-    [0x1e] = FD_FT_FAMILY_CONTROL,
+    [0x1c] = FD_FT_FAMILY_CONTROL | FD_FT_FAMILY_GPR,
+    [0x1d] = FD_FT_FAMILY_GPR,
+    [0x1e] = FD_FT_FAMILY_CONTROL | FD_FT_FAMILY_GPR,
     [0x20] = FD_FT_FAMILY_CONTROL,
     [0x22] = FD_FT_FAMILY_CONTROL,
     [0x1f] = FD_FT_FAMILY_GPR,
