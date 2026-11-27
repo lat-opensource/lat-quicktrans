@@ -24,13 +24,32 @@ t='''int main(void) {
  int noop[]={FT_ENDBR32,FT_ENDBR64,FT_PAUSE};
  for(int i=0;i<3;i++){ f.kind=noop[i]; assert(ft_emit_zero_code_allowed(&f)); }
  f.kind=FT_NOP_MULTI;f.id=dt_X86_INS_NOP;assert(ft_emit_zero_code_allowed(&f));
- f.id=dt_X86_INS_FSETPM;assert(!ft_emit_zero_code_allowed(&f));
+ f.id=dt_X86_INS_FSETPM;assert(ft_emit_zero_code_allowed(&f));
+ f.prefix0=dt_X86_PREFIX_LOCK;assert(!ft_emit_zero_code_allowed(&f));
+ f.prefix0=0;
  f.id=dt_X86_INS_FNOP;
  for(int mode=0;mode<3;mode++){option_soft_fpu=mode;assert(ft_emit_zero_code_allowed(&f)==(mode==0));}
  f=(FastTemplateFields){.kind=FT_BNDMOV,.id=dt_X86_INS_BNDMOV,.opcode0=0x0f,.opcode1=0x1a,.prefix2=dt_X86_PREFIX_OPSIZE};
  for(int op=0x1a;op<=0x1b;op++)for(int mod=0;mod<4;mod++)for(int reg=0;reg<8;reg++)for(int rm=0;rm<8;rm++)for(int rex=0;rex<16;rex++){
  f.opcode1=op;f.modrm_mod=mod;f.modrm_reg=reg;f.modrm_rm=rm;f.rex=rex;
  assert(ft_emit_zero_code_allowed(&f)==(!(rex&4)&&reg<=3&&(mod!=3||(!(rex&1)&&rm<=3))));
+ }
+ f=(FastTemplateFields){0};
+ /* An immediate of 64 is zero after applying the x86-64 count mask. */
+ int shifts[] = {FT_SHIFT_RM_IMM8, FT_ROL_RM64_IMM8, FT_ROR_RM64_IMM8};
+ for (int k=0; k<3; k++) for (int op=0; op<8; op++) {
+  for (int count=0; count<256; count++) for (int mod=0; mod<4; mod++) {
+   f=(FastTemplateFields){.kind=shifts[k], .opcode0=0xc1, .rex=8,
+                          .modrm_mod=mod, .modrm_reg=op, .imm=count};
+   bool allowed=false;
+#if !defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU_I386)
+   allowed = mod==3 && (count & 63)==0 &&
+             (k==0 ? (op<=1 || op>=4) : op==k-1);
+#endif
+   assert(ft_emit_zero_code_allowed(&f)==allowed);
+   f.prefix0=dt_X86_PREFIX_LOCK;
+   assert(!ft_emit_zero_code_allowed(&f));
+  }
  }
  f=(FastTemplateFields){0};
  int moves[]={FT_MOV128_XMM_XMMM,FT_MOV128_XMMM_XMM,FT_MOVSD_XMM_M64,FT_MOVSD_M64_XMM};
@@ -57,7 +76,7 @@ t='''int main(void) {
 '''
 with tempfile.TemporaryDirectory() as d:
  p=Path(d);(p/'test.c').write_text(h+s+t)
- for flags in (['-DQUICKTRANS_LATU'],['-DQUICKTRANS_LATU','-DCONFIG_SOFTMMU'],['-DCONFIG_SOFTMMU'],[]):
+ for flags in (['-DQUICKTRANS_LATU'],['-DQUICKTRANS_LATU','-DQUICKTRANS_LATU_I386'],['-DQUICKTRANS_LATU','-DCONFIG_SOFTMMU'],['-DCONFIG_SOFTMMU'],[]):
   subprocess.run(['cc','-std=c11','-fsanitize=undefined',*flags,str(p/'test.c'),'-o',str(p/'test')],check=True)
   subprocess.run([str(p/'test')],check=True)
-print('zero-output allowlist: four configurations passed')
+print('zero-output allowlist: five configurations passed')
