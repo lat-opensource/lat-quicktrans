@@ -162,6 +162,7 @@ static void fd_ft_init_fields(FastTemplateFields *fields,
     fields->atomic_no_barrier = false;
     fields->direct_float_result = false;
     fields->direct_float_xx = false;
+    fields->addr16 = s->aflag == 16;
     fields->addr32 = s->aflag == 32;
     fields->addr64 = s->aflag == 64;
     fields->skip_flags = false;
@@ -194,7 +195,17 @@ static bool fd_ft_read_modrm(FDState *s, FastTemplateFields *fields)
     rm = modrm & 7;
     base = rm;
 
-    if (mod != 3 && rm == 4) {
+    if (s->aflag == 16 && mod != 1) {
+        if (mod == 2 || (mod == 0 && rm == 6)) {
+            if (s->code_size - s->pos < 2) {
+                return false;
+            }
+            fields->disp = (int16_t)fd_ft_read_u16(s->code + s->pos);
+            s->pos += 2;
+        }
+        return true;
+    }
+    if (s->aflag != 16 && mod != 3 && rm == 4) {
         int sib = fd_read_byte(s);
 
         if (sib < 0) {

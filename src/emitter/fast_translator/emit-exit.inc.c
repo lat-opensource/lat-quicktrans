@@ -338,6 +338,13 @@ static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
     target = ft_exit_target_pc(target);
     tb->next_pc[succ_id] = target;
 #ifdef CONFIG_SOFTMMU
+    if (tb->cs_base && !(tb->flags & HF_CS64_MASK)) {
+        /* The dispatcher adds CS.base to EIP. Direct targets above are
+         * linear addresses, including the fall-through after XLAT. */
+        ft_emit_li64(out, la_a5, (uint32_t)(target - tb->cs_base));
+        ft_emit_tu_indirect_dispatch_exit(tb, out, la_a5, la_a6);
+        return;
+    }
     if (tb->flags & HF_INHIBIT_IRQ_MASK) {
         ft_emit_li64(out, la_a5, target);
         ft_emit_tu_indirect_dispatch_exit(tb, out, la_a5, la_a6);

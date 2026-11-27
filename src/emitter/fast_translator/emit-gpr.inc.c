@@ -1162,23 +1162,32 @@ static int ft_emit_xlat_template(const FastTemplateFields *fields,
 {
     uint32_t *out = code;
 
-    (void)tb;
+    bool compat = tb && !(tb->flags & HF_CS64_MASK);
+    int seg = fields->segment;
     (void)pc;
 
-    if (fields->prefix0 != 0 ||
-        (fields->prefix2 != 0 && fields->prefix2 != dt_X86_PREFIX_OPSIZE) ||
-        fields->segment >= 0) {
-        return 0;
-    }
-
     FT_LA_BSTRPICK_D_EMIT(&out, la_t0, ft_gpr(rax_index), 7, 0);
-    if (fields->addr32) {
-        FT_LA_ADD_D_EMIT(&out, la_t0, ft_gpr(rbx_index), la_t0);
-        FT_LA_BSTRPICK_D_EMIT(&out, la_t0, la_t0, 31, 0);
-        FT_LA_LD_BU_EMIT(&out, la_t0, la_t0, 0);
-    } else {
+    if (fields->addr64 && seg != R_FS && seg != R_GS) {
         FT_LA_LDX_BU_EMIT(&out, la_t0, ft_gpr(rbx_index), la_t0);
+        FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(rax_index), la_t0, 7, 0);
+        return out - code;
     }
+    FT_LA_ADD_D_EMIT(&out, la_t0, ft_gpr(rbx_index), la_t0);
+    if (fields->addr16 || fields->addr32) {
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t0, la_t0, fields->addr16 ? 15 : 31, 0);
+    }
+    if (compat && seg < 0) {
+        seg = R_DS;
+    }
+    if ((compat && seg >= 0) || seg == R_FS || seg == R_GS) {
+        ft_emit_load_env(&out, la_t1, offsetof(CPUX86State, segs[seg].base),
+                         FT_LA_OPCODE_LD_D);
+        FT_LA_ADD_D_EMIT(&out, la_t0, la_t0, la_t1);
+        if (compat) {
+            FT_LA_BSTRPICK_D_EMIT(&out, la_t0, la_t0, 31, 0);
+        }
+    }
+    FT_LA_LD_BU_EMIT(&out, la_t0, la_t0, 0);
     FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(rax_index), la_t0, 7, 0);
     return (out - code);
 }

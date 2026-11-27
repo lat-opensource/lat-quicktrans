@@ -67,7 +67,7 @@ static inline int ft_modrm_reg_index(const FastTemplateFields *fields)
 
 static inline bool ft_rip_relative_mem(const FastTemplateFields *fields)
 {
-    return !fields->addr32 && fields->segment < 0 &&
+    return !fields->addr16 && !fields->addr32 && fields->segment < 0 &&
            fields->modrm_mod == 0 &&
            fields->modrm_rm == 5;
 }
@@ -306,6 +306,30 @@ static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
     const int tmp0 = ft_addr_scratch0();
     const int tmp1 = ft_addr_scratch1();
 
+    if (fields->addr16) {
+        static const int bases[] = { rbx_index, rbx_index, rbp_index, rbp_index,
+                                     rsi_index, rdi_index, rbp_index, rbx_index };
+        static const int indices[] = { rsi_index, rdi_index, rsi_index, rdi_index };
+        int rm = fields->modrm_rm;
+
+        ft_emit_li32(out, tmp0, (uint16_t)fields->disp);
+        if (rm != 6 || fields->modrm_mod != 0) {
+            FT_LA_ADD_D_EMIT(out, tmp0, tmp0, ft_gpr(bases[rm]));
+        }
+        if (rm < 4) {
+            FT_LA_ADD_D_EMIT(out, tmp0, tmp0, ft_gpr(indices[rm]));
+        }
+        FT_LA_BSTRPICK_D_EMIT(out, tmp0, tmp0, 15, 0);
+        if (fields->segment >= 0) {
+            ft_emit_load_env(out, tmp1, offsetof(CPUX86State, segs[fields->segment].base),
+                             FT_LA_OPCODE_LD_D);
+            FT_LA_ADD_D_EMIT(out, tmp0, tmp0, tmp1);
+            FT_LA_BSTRPICK_D_EMIT(out, tmp0, tmp0, 31, 0);
+        }
+        *addr_reg = tmp0;
+        return true;
+    }
+
     if (fields->addr64 && fields->segment >= 0 &&
         fields->modrm_mod == 0 && fields->modrm_rm == 5) {
         target_ulong next = fields->address + fields->size;
@@ -515,7 +539,7 @@ static bool ft_emit_rip_or_mem_addr(uint32_t **out,
                                     const FastTemplateFields *fields,
                                     target_ulong pc, int *addr_reg)
 {
-    if (!fields->addr32 && fields->segment < 0 &&
+    if (!fields->addr16 && !fields->addr32 && fields->segment < 0 &&
         fields->modrm_mod == 0 &&
         fields->modrm_rm == 5) {
         target_ulong target = pc + fields->size + fields->disp;

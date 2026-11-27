@@ -1630,34 +1630,8 @@ int fd_dispatch_sse(FDState *s, int op, struct la_dt_insn *info)
         }
         info->x86.operands[0].access = 0;
         info->x86.operands[1].access = 0;
-        int base = rw | s->rex_b;
-        int index = -1, scale = 0, havesib = 0;
-        if (s->aflag == 64 || s->aflag == 32) {
-            if (rw == 4) {
-                int sib = fd_read_byte_s(s);
-                if (sib < 0) return 0;
-                scale = (sib >> 6) & 3;
-                index = ((sib >> 3) & 7) | s->rex_x;
-                if (index == 4) index = -1;
-                base = (sib & 7) | s->rex_b; havesib = 1;
-            }
-            switch (mod_val) {
-            case 0:
-                if ((base & 7) == 5) {
-                    if (s->aflag == 64 && !havesib)
-                        info->x86.operands[mem_idx].mem.base = dt_X86_REG_RIP;
-                    info->x86.operands[mem_idx].mem.disp = (int32_t)fd_read_imm32_s(s);
-                    base = -1;
-                }
-                break;
-            case 1: info->x86.operands[mem_idx].mem.disp = (int8_t)fd_read_byte_s(s); break;
-            case 2: info->x86.operands[mem_idx].mem.disp = (int32_t)fd_read_imm32_s(s); break;
-            }
-        }
-        if (base >= 0) info->x86.operands[mem_idx].mem.base = fd_reg_gpr(base, s);
-        if (index >= 0) info->x86.operands[mem_idx].mem.index = fd_reg_gpr(index, s);
-        info->x86.operands[mem_idx].mem.scale = 1 << scale;
-        return 1;
+        return fd_decode_mem_addr_s(s, &info->x86.operands[mem_idx],
+                                    mod_val, rw) >= 0;
     }
 
     /* Grp shift (0x71/0x72/0x73): instruction depends on ModRM reg field */
