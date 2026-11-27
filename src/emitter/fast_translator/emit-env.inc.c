@@ -342,6 +342,7 @@ static void ft_emit_save_gprs_to_env(uint32_t **out)
     }
 }
 
+#ifndef QUICKTRANS_LATU_I386
 static int ft_emit_raise_syscall(uint32_t **out, TranslationBlock *tb,
                                  target_ulong pc,
                                  int next_eip_addend)
@@ -355,7 +356,7 @@ static int ft_emit_raise_syscall(uint32_t **out, TranslationBlock *tb,
      */
     ft_emit_li64(out, la_t0, pc);
     ft_emit_store_env(out, la_t0, lsenv_offset_of_eip(lsenv),
-                      FT_LA_OPCODE_ST_D);
+                      FT_LA_ST_TARGET);
     bool static_context = ft_emit_default_helper_prologue(out, false);
     ft_emit_cpu_env_ptr(out, la_a0);
     FT_LA_ADDI_D_EMIT(out, la_a1, la_zero, next_eip_addend);
@@ -378,7 +379,7 @@ static int ft_emit_raise_syscall(uint32_t **out, TranslationBlock *tb,
 
     ft_emit_li64(out, la_t0, pc);
     ft_emit_store_env(out, la_t0, lsenv_offset_of_eip(lsenv),
-                      FT_LA_OPCODE_ST_D);
+                      FT_LA_ST_TARGET);
     ft_emit_cpu_env_ptr(out, la_a0);
     FT_LA_ADDI_D_EMIT(out, la_a1, la_zero, next_eip_addend);
     ft_emit_host_call(out, (void *)helper_syscall, 1u << 0);
@@ -386,6 +387,7 @@ static int ft_emit_raise_syscall(uint32_t **out, TranslationBlock *tb,
 #endif
     return *out - start;
 }
+#endif
 
 static void ft_emit_save_fprs_for_exception(uint32_t **out)
 {
@@ -441,7 +443,7 @@ static int ft_emit_raise_exception(uint32_t **out, target_ulong pc,
 #endif
 
     ft_emit_li64(out, la_t0, pc);
-    ft_emit_store_env(out, la_t0, lsenv_offset_of_eip(lsenv), FT_LA_OPCODE_ST_D);
+    ft_emit_store_env(out, la_t0, lsenv_offset_of_eip(lsenv), FT_LA_ST_TARGET);
 
     ft_emit_cpu_env_ptr(out, la_a0);
     FT_LA_ADDI_D_EMIT(out, la_a1, la_zero, exception);

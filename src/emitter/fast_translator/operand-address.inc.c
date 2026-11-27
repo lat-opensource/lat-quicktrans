@@ -153,6 +153,7 @@ static int ft_x86_gpr_index(dt_x86_reg reg)
     case dt_X86_REG_EDI:
     case dt_X86_REG_RDI:
         return rdi_index;
+#ifndef QUICKTRANS_LATU_I386
     case dt_X86_REG_R8:
     case dt_X86_REG_R8D:
     case dt_X86_REG_R8W:
@@ -193,6 +194,7 @@ static int ft_x86_gpr_index(dt_x86_reg reg)
     case dt_X86_REG_R15W:
     case dt_X86_REG_R15B:
         return r15_index;
+#endif
     default:
         return -1;
     }
@@ -299,6 +301,41 @@ static bool ft_base_from_modrm_sib_with_index(const FastTemplateFields *fields,
     return *base < GPR_NUM;
 }
 
+#if defined(QUICKTRANS_LATU_I386) || defined(QUICKTRANS_LATU)
+#include "quicktrans/detail/i386-address.h"
+
+static bool ft_emit_addr16(uint32_t **out, const FastTemplateFields *f,
+                           int dst, bool add_segment)
+{
+    int base, index;
+    const int scratch = ft_addr_scratch1();
+    ft_i386_address_regs(f->modrm_mod, f->modrm_rm, &base, &index);
+    if (!ft_emit_li32(out, dst, (uint16_t)f->disp)) {
+        return false;
+    }
+    if (base >= 0) {
+        FT_LA_ADD_D_EMIT(out, dst, dst, ft_gpr(base));
+    }
+    if (index >= 0) {
+        FT_LA_ADD_D_EMIT(out, dst, dst, ft_gpr(index));
+    }
+    FT_LA_BSTRPICK_D_EMIT(out, dst, dst, 15, 0);
+    if (add_segment) {
+        int segment = f->segment;
+        if (segment < 0) {
+            segment = base == ebp_index ? R_SS : R_DS;
+        }
+        ft_emit_load_env(out, scratch, offsetof(CPUX86State, segs[segment].base),
+                         FT_LA_LD_TARGET);
+        ft_emit_segment_sum(out, dst, dst, scratch);
+#ifndef QUICKTRANS_LATU_I386
+        FT_LA_BSTRPICK_D_EMIT(out, dst, dst, 31, 0);
+#endif
+    }
+    return true;
+}
+#endif
+
 static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
                              int *addr_reg)
 {
@@ -306,6 +343,46 @@ static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
     const int tmp0 = ft_addr_scratch0();
     const int tmp1 = ft_addr_scratch1();
 
+#if defined(QUICKTRANS_LATU_I386) || defined(QUICKTRANS_LATU)
+    if (fields->addr16) {
+        *addr_reg = tmp0;
+        return ft_emit_addr16(out, fields, tmp0, true);
+    }
+#endif
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* With no base, use the displacement as the addend of the scaled index. */
+    if (fields->segment < 0 && fields->modrm_mod == 0 &&
+        fields->modrm_rm == 4 && (fields->sib & 7) == 5 &&
+        ft_sib_has_index(fields) && !ft_fits_simm12(fields->disp)) {
+        int index = ft_sib_index_index(fields);
+        int scale = ft_sib_scale(fields);
+
+#ifdef QUICKTRANS_LATU_I386
+        bool wrap = true;
+#else
+        bool wrap = fields->addr32;
+#endif
+
+        if (index >= GPR_NUM ||
+            !ft_emit_li32(out, tmp0, (uint32_t)fields->disp)) {
+            return false;
+        }
+        if (scale) {
+            if (wrap) {
+                FT_LA_ALSL_WU_EMIT(out, tmp0, ft_gpr(index), tmp0, scale - 1);
+            } else {
+                FT_LA_ALSL_D_EMIT(out, tmp0, ft_gpr(index), tmp0, scale - 1);
+            }
+        } else {
+            FT_LA_ADD_D_EMIT(out, tmp0, ft_gpr(index), tmp0);
+            if (wrap) {
+                FT_LA_BSTRPICK_D_EMIT(out, tmp0, tmp0, 31, 0);
+            }
+        }
+        *addr_reg = tmp0;
+        return true;
+    }
+#else
     if (fields->addr16) {
         static const int bases[] = { rbx_index, rbx_index, rbp_index, rbp_index,
                                      rsi_index, rdi_index, rbp_index, rbx_index };
@@ -345,9 +422,54 @@ static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
         return true;
     }
 
+#endif
+#ifdef QUICKTRANS_LATU_I386
+    /* Segment-relative addresses wrap after adding the segment base below. */
+    if (fields->addr32 && fields->segment < 0) {
+#else
     if (fields->addr32) {
-        FastTemplateFields offset_fields = *fields;
+#endif
         int offset_reg;
+#ifdef QUICKTRANS_LATU_I386
+        /* A flat [base] only needs a zero-extended 32-bit offset. */
+        if (fields->modrm_mod == 0 && fields->modrm_rm != 4 &&
+            fields->modrm_rm != 5 && fields->segment < 0 && !fields->disp) {
+            if (!ft_base_from_modrm_sib(fields, &base)) {
+                return false;
+            }
+            FT_LA_BSTRPICK_D_EMIT(out, tmp0, ft_gpr(base), 31, 0);
+            *addr_reg = tmp0;
+            return true;
+        }
+#endif
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        if (fields->segment < 0 && fields->modrm_rm == 4 &&
+            ft_sib_scale(fields) && ft_sib_has_index(fields) &&
+            ft_base_from_modrm_sib_with_index(fields, &base)) {
+            int index = ft_sib_index_index(fields);
+            int addend = ft_gpr(base);
+
+            if (index >= GPR_NUM) {
+                return false;
+            }
+            if (fields->disp) {
+                if (ft_fits_simm12(fields->disp)) {
+                    FT_LA_ADDI_D_EMIT(out, tmp0, addend, fields->disp);
+                } else {
+                    if (!ft_emit_li32(out, tmp0, (uint32_t)fields->disp)) {
+                        return false;
+                    }
+                    FT_LA_ADD_D_EMIT(out, tmp0, addend, tmp0);
+                }
+                addend = tmp0;
+            }
+            FT_LA_ALSL_WU_EMIT(out, tmp0, ft_gpr(index), addend,
+                              ft_sib_scale(fields) - 1);
+            *addr_reg = tmp0;
+            return true;
+        }
+#endif
+        FastTemplateFields offset_fields = *fields;
 
         if (fields->modrm_mod == 0 && fields->modrm_rm == 5) {
             if (!ft_emit_li32(out, tmp0, (uint32_t)fields->disp)) {
@@ -360,8 +482,8 @@ static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
                 if (!ft_fits_simm12(offset)) {
                     return false;
                 }
-                ft_emit_load_env(out, tmp1, offset, FT_LA_OPCODE_LD_D);
-                FT_LA_ADD_D_EMIT(out, tmp0, tmp0, tmp1);
+                ft_emit_load_env(out, tmp1, offset, FT_LA_LD_TARGET);
+                ft_emit_segment_sum(out, tmp0, tmp0, tmp1);
             }
             *addr_reg = tmp0;
             return true;
@@ -383,8 +505,8 @@ static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
             if (!ft_fits_simm12(offset)) {
                 return false;
             }
-            ft_emit_load_env(out, tmp1, offset, FT_LA_OPCODE_LD_D);
-            FT_LA_ADD_D_EMIT(out, tmp0, tmp0, tmp1);
+            ft_emit_load_env(out, tmp1, offset, FT_LA_LD_TARGET);
+            ft_emit_segment_sum(out, tmp0, tmp0, tmp1);
         }
         *addr_reg = tmp0;
         return true;
@@ -397,7 +519,7 @@ static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
         if (!ft_fits_simm12(seg_base_offset)) {
             return false;
         }
-        ft_emit_load_env(out, tmp1, seg_base_offset, FT_LA_OPCODE_LD_D);
+        ft_emit_load_env(out, tmp1, seg_base_offset, FT_LA_LD_TARGET);
 
         if (fields->modrm_rm == 4 && ft_sib_has_index(fields)) {
             int index = ft_sib_index_index(fields);
@@ -430,9 +552,12 @@ static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
                 }
             }
             FT_LA_ADD_D_EMIT(out, tmp1, tmp1, tmp0);
-        } else if (fields->modrm_rm == 4 &&
-                   fields->modrm_mod == 0 &&
-                   (fields->sib & 7) == 5) {
+        } else if ((fields->modrm_rm == 4 && fields->modrm_mod == 0 &&
+                    (fields->sib & 7) == 5)
+#ifdef QUICKTRANS_LATU_I386
+                   || (fields->modrm_rm == 5 && fields->modrm_mod == 0)
+#endif
+                  ) {
             /* Segment-relative absolute disp32, e.g. fs:[disp32]. */
         } else {
             if (!ft_base_from_modrm_sib(fields, &base)) {
@@ -452,6 +577,9 @@ static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
                 FT_LA_ADD_D_EMIT(out, tmp1, tmp1, tmp0);
             }
         }
+#ifdef QUICKTRANS_LATU_I386
+        FT_LA_BSTRPICK_D_EMIT(out, tmp1, tmp1, 31, 0);
+#endif
         *addr_reg = tmp1;
         return true;
     }
@@ -494,7 +622,7 @@ static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
                 if (!ft_emit_li32(out, tmp1, (uint32_t)fields->disp)) {
                     return false;
                 }
-                FT_LA_ADD_D_EMIT(out, tmp0, tmp0, tmp1);
+                ft_emit_segment_sum(out, tmp0, tmp0, tmp1);
             }
         }
         *addr_reg = tmp0;

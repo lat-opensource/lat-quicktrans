@@ -245,12 +245,12 @@ static bool ft_emit_data_store(uint32_t **out, target_ulong guest_pc,
     }
     FT_LA_OR_EMIT(out, la_a1, value, la_zero);
     FT_LA_ADDI_D_EMIT(out, la_a2, la_zero, bytes);
-    for (int i = r8_index; i <= r15_index; i++) {
+    for (int i = 8; i < GPR_NUM; i++) {
         ft_emit_store_env(out, ft_gpr(i), lsenv_offset_of_gpr(lsenv, i),
                           FT_LA_OPCODE_ST_D);
     }
     ft_emit_host_call(out, (void *)page_store_data_mixed, 1u << 0);
-    for (int i = r8_index; i <= r15_index; i++) {
+    for (int i = 8; i < GPR_NUM; i++) {
         ft_emit_load_env(out, ft_gpr(i), lsenv_offset_of_gpr(lsenv, i),
                          FT_LA_OPCODE_LD_D);
     }

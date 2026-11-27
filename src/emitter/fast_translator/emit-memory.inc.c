@@ -69,6 +69,55 @@ static int ft_store_scratch_reg(int src_reg, int addr_reg)
     return la_t4;
 }
 
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+#define FT_HAS_USER_RIP_LOAD
+/* Complete the memory read before the consumer modifies guest state. */
+static bool ft_emit_user_rip_load(uint32_t **out, target_ulong target,
+                                 uint32_t opcode, int *src_reg)
+{
+    int displacement = ft_simm12_field(target);
+
+    if (!ft_emit_guest_addr(out, la_t1, target - displacement)) {
+        return false;
+    }
+    ft_emit_raw(out, ft_gpr3_imm12(opcode, la_t0, la_t1, displacement));
+    *src_reg = la_t0;
+    return true;
+}
+
+
+/* Use a single unaligned load only on hosts advertising hardware UAL. */
+static bool ft_emit_bsf_rip32(uint32_t **out, target_ulong target, int *src,
+                               bool flags_dead)
+{
+    bool word = (target & 3) == 0;
+#if defined(HWCAP_LOONGARCH_UAL)
+    if (!word && flags_dead) {
+        word = (qemu_getauxval(AT_HWCAP) & HWCAP_LOONGARCH_UAL) != 0;
+    }
+#endif
+    if (word) {
+        return ft_emit_user_rip_load(out, target, FT_LA_OPCODE_LD_WU, src);
+    }
+    if (!ft_emit_guest_addr(out, la_t1, target)) {
+        return false;
+    }
+    if (target & 1) {
+        FT_LA_LD_BU_EMIT(out, la_t0, la_t1, 0);
+        FT_LA_LD_HU_EMIT(out, la_t2, la_t1, 1);
+        FT_LA_LD_BU_EMIT(out, la_t3, la_t1, 3);
+        FT_LA_BSTRINS_D_EMIT(out, la_t0, la_t2, 23, 8);
+        FT_LA_BSTRINS_D_EMIT(out, la_t0, la_t3, 31, 24);
+    } else {
+        FT_LA_LD_HU_EMIT(out, la_t0, la_t1, 0);
+        FT_LA_LD_HU_EMIT(out, la_t2, la_t1, 2);
+        FT_LA_BSTRINS_D_EMIT(out, la_t0, la_t2, 31, 16);
+    }
+    *src = la_t0;
+    return true;
+}
+#endif
+
 static bool ft_emit_load_rm64(uint32_t **out, const FastTemplateFields *fields,
                               target_ulong pc, int *src_reg)
 {
@@ -85,6 +134,11 @@ static bool ft_emit_load_rm64(uint32_t **out, const FastTemplateFields *fields,
     if (ft_rip_relative_mem(fields)) {
         target_ulong target = pc + fields->size + fields->disp;
 
+#ifdef FT_HAS_USER_RIP_LOAD
+        if (fields->alu_op == FT_ALU_CMP) {
+            return ft_emit_user_rip_load(out, target, FT_LA_OPCODE_LD_D, src_reg);
+        }
+#endif
         if (!ft_emit_guest_addr(out, la_t1, target)) {
             return false;
         }
@@ -132,6 +186,11 @@ static bool ft_emit_load_rm16(uint32_t **out, const FastTemplateFields *fields,
     if (ft_rip_relative_mem(fields)) {
         target_ulong target = pc + fields->size + fields->disp;
 
+#ifdef FT_HAS_USER_RIP_LOAD
+        if (fields->alu_op == FT_ALU_CMP) {
+            return ft_emit_user_rip_load(out, target, FT_LA_OPCODE_LD_H, src_reg);
+        }
+#endif
         if (!ft_emit_guest_addr(out, la_t1, target)) {
             return false;
         }
@@ -211,6 +270,11 @@ static bool ft_emit_load_rm32(uint32_t **out, const FastTemplateFields *fields,
     if (ft_rip_relative_mem(fields)) {
         target_ulong target = pc + fields->size + fields->disp;
 
+#ifdef FT_HAS_USER_RIP_LOAD
+        if (fields->alu_op == FT_ALU_CMP) {
+            return ft_emit_user_rip_load(out, target, FT_LA_OPCODE_LD_W, src_reg);
+        }
+#endif
         if (!ft_emit_guest_addr(out, la_t1, target)) {
             return false;
         }
@@ -218,8 +282,13 @@ static bool ft_emit_load_rm32(uint32_t **out, const FastTemplateFields *fields,
             FT_LA_LD_BU_EMIT(out, la_t0, la_t1, 0);
             for (int i = 1; i < 4; ++i) {
                 FT_LA_LD_BU_EMIT(out, la_t2, la_t1, i);
+#if defined(QUICKTRANS_LATU) && !defined(QUICKTRANS_LATU_I386)
+                FT_LA_BSTRINS_D_EMIT(out, la_t0, la_t2,
+                                     i * 8 + 7, i * 8);
+#else
                 FT_LA_SLLI_D_EMIT(out, la_t2, la_t2, i * 8);
                 FT_LA_OR_EMIT(out, la_t0, la_t0, la_t2);
+#endif
             }
             *src_reg = la_t0;
             return true;
@@ -318,7 +387,17 @@ static bool ft_emit_load_rm8(uint32_t **out, const FastTemplateFields *fields,
     }
 }
 
-#if defined(CONFIG_SOFTMMU)
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+static bool ft_split_rip_store(const FastTemplateFields *fields,
+                               target_ulong address, unsigned int width)
+{
+    /* A scalar guest store must not expose partial bytes on a page fault.
+     * System-register instructions retain their separate store behavior. */
+    return width == 2 && (address & 1) &&
+           (fields->kind == FT_SLDT || fields->kind == FT_STR ||
+            fields->kind == FT_SMSW);
+}
+#elif defined(CONFIG_SOFTMMU)
 static bool ft_split_rip_store(const FastTemplateFields *fields,
                                target_ulong address, unsigned int width)
 {
@@ -331,6 +410,36 @@ static bool ft_split_rip_store(const FastTemplateFields *fields,
 }
 #else
 #define ft_split_rip_store(fields, address, width) (!ft_rip_access_single(address, width))
+#endif
+
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+/* A single load/store with a signed byte displacement can supply the
+ * low 12 address bits. Segmented and address-overridden operands still
+ * require the normal address calculation before the memory access. */
+static inline int ft_mov_access_offset(const FastTemplateFields *fields,
+                                       target_ulong pc, int addr)
+{
+    if (ft_rip_relative_mem(fields)) {
+        return ft_simm12_field(pc + fields->size + fields->disp);
+    }
+    return ft_mem_access_offset(fields, addr);
+}
+
+static inline bool ft_emit_mov_mem_addr(uint32_t **out,
+                                        const FastTemplateFields *fields,
+                                        target_ulong pc, int *addr)
+{
+    if (ft_rip_relative_mem(fields)) {
+        target_ulong target = pc + fields->size + fields->disp;
+
+        *addr = ft_addr_scratch0();
+        return ft_emit_guest_addr(out, *addr, target - ft_simm12_field(target));
+    }
+    return ft_emit_mem_addr(out, fields, addr);
+}
+#else
+#define ft_mov_access_offset(fields, pc, addr) ft_mem_access_offset(fields, addr)
+#define ft_emit_mov_mem_addr ft_emit_rip_or_mem_addr
 #endif
 
 static bool ft_emit_store_rm64(uint32_t **out, const FastTemplateFields *fields,
@@ -353,13 +462,24 @@ static bool ft_emit_store_rm64(uint32_t **out, const FastTemplateFields *fields,
         int addr_reg = src_reg == la_t1 ? la_t3 : la_t1;
         int tmp_reg = ft_store_scratch_reg(src_reg, addr_reg);
 
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+        if (fields->kind == FT_MOV_RM64_R64) {
+            int offset = ft_simm12_field(target);
+
+            if (!ft_emit_guest_addr(out, addr_reg, target - offset)) {
+                return false;
+            }
+            FT_LA_ST_D_EMIT(out, src_reg, addr_reg, offset);
+            return true;
+        }
+#endif
         if (!ft_emit_guest_addr(out, addr_reg, target)) {
             return false;
         }
         if (ft_emit_data_store(out, pc, addr_reg, 0, src_reg, 8)) {
             return true;
         }
-        if ((target & 7) == 0) {
+        if (!ft_split_rip_store(fields, target, 8)) {
             FT_LA_ST_D_EMIT(out, src_reg, addr_reg, 0);
             return true;
         }
@@ -417,7 +537,7 @@ static bool ft_emit_store_rm32(uint32_t **out, const FastTemplateFields *fields,
         if (ft_emit_data_store(out, pc, addr_reg, 0, src_reg, 4)) {
             return true;
         }
-        if (target & 3) {
+        if (ft_split_rip_store(fields, target, 4)) {
             for (int i = 0; i < 4; ++i) {
                 if (i == 0) {
                     FT_LA_ST_B_EMIT(out, src_reg, addr_reg, 0);
@@ -444,6 +564,24 @@ static bool ft_emit_store_rm32(uint32_t **out, const FastTemplateFields *fields,
     return true;
 }
 
+/* The address scratch registers may not contain a live value. */
+static inline bool ft_emit_store_rm16_prepared(uint32_t **out,
+                                       const FastTemplateFields *fields,
+                                       target_ulong pc, int value_reg)
+{
+    int dst_or_addr;
+
+    if (!ft_emit_mem_addr(out, fields, &dst_or_addr)) {
+        return false;
+    }
+    int offset = ft_mem_access_offset(fields, dst_or_addr);
+
+    if (!ft_emit_data_store(out, pc, dst_or_addr, offset, value_reg, 2)) {
+        FT_LA_ST_H_EMIT(out, value_reg, dst_or_addr, offset);
+    }
+    return true;
+}
+
 static bool ft_emit_store_rm16(uint32_t **out, const FastTemplateFields *fields,
                                target_ulong pc, int src_reg)
 {
@@ -464,13 +602,24 @@ static bool ft_emit_store_rm16(uint32_t **out, const FastTemplateFields *fields,
         int addr_reg = src_reg == la_t1 ? la_t3 : la_t1;
         int tmp_reg = ft_store_scratch_reg(src_reg, addr_reg);
 
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+        if (fields->kind == FT_MOV_RM_SEG) {
+            int offset = ft_simm12_field(target);
+
+            if (!ft_emit_guest_addr(out, addr_reg, target - offset)) {
+                return false;
+            }
+            FT_LA_ST_H_EMIT(out, src_reg, addr_reg, offset);
+            return true;
+        }
+#endif
         if (!ft_emit_guest_addr(out, addr_reg, target)) {
             return false;
         }
         if (ft_emit_data_store(out, pc, addr_reg, 0, src_reg, 2)) {
             return true;
         }
-        if (target & 1) {
+        if (ft_split_rip_store(fields, target, 2)) {
             FT_LA_ST_B_EMIT(out, src_reg, addr_reg, 0);
             FT_LA_SRLI_D_EMIT(out, tmp_reg, src_reg, 8);
             FT_LA_ST_B_EMIT(out, tmp_reg, addr_reg, 1);
@@ -481,15 +630,7 @@ static bool ft_emit_store_rm16(uint32_t **out, const FastTemplateFields *fields,
     }
 
     value_reg = ft_store_preserve_src(out, fields, src_reg);
-    if (!ft_emit_mem_addr(out, fields, &dst_or_addr)) {
-        return false;
-    }
-    int offset = ft_mem_access_offset(fields, dst_or_addr);
-
-    if (!ft_emit_data_store(out, pc, dst_or_addr, offset, value_reg, 2)) {
-        FT_LA_ST_H_EMIT(out, value_reg, dst_or_addr, offset);
-    }
-    return true;
+    return ft_emit_store_rm16_prepared(out, fields, pc, value_reg);
 }
 
 static bool ft_emit_store_rm8(uint32_t **out, const FastTemplateFields *fields,

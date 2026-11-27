@@ -6,6 +6,15 @@
 
 /* Core LA encoding and register mapping helpers. */
 
+/* Width of target_ulong CPU state fields, including EIP and segment bases. */
+#ifdef QUICKTRANS_LATU_I386
+#define FT_LA_LD_TARGET FT_LA_OPCODE_LD_WU
+#define FT_LA_ST_TARGET FT_LA_OPCODE_ST_W
+#else
+#define FT_LA_LD_TARGET FT_LA_OPCODE_LD_D
+#define FT_LA_ST_TARGET FT_LA_OPCODE_ST_D
+#endif
+
 static inline uint32_t ft_gpr3(uint32_t opcode, int rd, int rj, int rk)
 {
     return opcode | rd | (rj << 5) | (rk << 10);
@@ -153,6 +162,15 @@ static inline uint32_t ft_bstrins_d(int rd, int rj, int msb, int lsb)
     return 0x00800000u | rd | (rj << 5) |
            (((uint32_t)lsb & 0x3f) << 10) |
            (((uint32_t)msb & 0x3f) << 16);
+}
+
+/* In an i386 target the complete linear address wraps at 4 GiB. */
+static inline void ft_emit_segment_sum(uint32_t **out, int dst, int offset, int base)
+{
+    FT_LA_ADD_D_EMIT(out, dst, offset, base);
+#ifdef QUICKTRANS_LATU_I386
+    FT_LA_BSTRPICK_D_EMIT(out, dst, dst, 31, 0);
+#endif
 }
 
 static inline int ft_gpr(int x86_index)
