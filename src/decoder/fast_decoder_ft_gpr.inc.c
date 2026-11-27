@@ -63,7 +63,8 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
         return fd_ft_finish_match(decoded, s, kind, false);
     }
 
-    if (!two_byte && !s->mode && (opcode0 == 0xc4 || opcode0 == 0xc5)) {
+    if (!two_byte && !s->mode && (opcode0 == 0xc4 || opcode0 == 0xc5) &&
+        (s->pos >= s->code_size || (s->code[s->pos] & 0xc0) != 0xc0)) {
         FastTemplateKind kind = opcode0 == 0xc4 ? FT_LES : FT_LDS;
         int id = opcode0 == 0xc4 ? dt_X86_INS_LES : dt_X86_INS_LDS;
 
@@ -89,7 +90,7 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
     if (!two_byte && opcode0 >= 0xa0 && opcode0 <= 0xa3) {
         FastTemplateKind kind = opcode0 < 0xa2 ? FT_MOV_ACC_MOFFS :
                                                   FT_MOV_MOFFS_ACC;
-        int addr_size = s->aflag == 64 ? 8 : 4;
+        int addr_size = s->aflag / 8;
         int width = (opcode0 & 1) == 0 ? 8 :
                     s->rex_w ? 64 :
                     s->prefix[2] == dt_X86_PREFIX_OPSIZE ? 16 : 32;
@@ -101,7 +102,8 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
                           dt_X86_INS_MOV);
         decoded->fields.imm64 = addr_size == 8 ?
                                 fd_ft_read_u64(s->code + s->pos) :
-                                fd_ft_read_u32(s->code + s->pos);
+                                addr_size == 4 ? fd_ft_read_u32(s->code + s->pos) :
+                                fd_ft_read_u16(s->code + s->pos);
         decoded->fields.alu_width = width;
         s->pos += addr_size;
         return fd_ft_finish_match(decoded, s, kind, false);
@@ -134,14 +136,15 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
         if (s->pos + 3 > s->code_size) {
             return FD_FT_REJECT;
         }
-        if (s->prefix[0] || s->prefix[1] || s->prefix[3] || s->has_rex) {
+        if ((s->prefix[0] || s->prefix[1] || s->prefix[3] || s->has_rex) &&
+            !fd_enter_ignored_prefix(s->prefix[0], s->mode)) {
             return FD_FT_NO_MATCH;
         }
         allocation = s->code[s->pos] | (s->code[s->pos + 1] << 8);
         nesting_level = s->code[s->pos + 2] & 31;
-        if (s->prefix[2] == dt_X86_PREFIX_OPSIZE) {
+        if (s->prefix[2] == dt_X86_PREFIX_OPSIZE && !s->rex_w) {
             kind = FT_ENTER16;
-        } else if (s->prefix[2] == 0) {
+        } else if (s->prefix[2] == 0 || s->rex_w) {
             kind = allocation == 0 && nesting_level == 1 ?
                    FT_ENTER_ZERO_LEVEL1 : FT_ENTER;
         } else {
@@ -163,7 +166,8 @@ static inline FastDecoderFTMatch fd_ft_try_gpr(FDState *s, uint8_t opcode0,
     }
 
     if (!two_byte && opcode0 == 0xd7) {
-        if (s->aflag == 16 || s->prefix[0] || s->prefix[1] ||
+        if (!fd_xlat_address_supported(s->prefix[1], s->aflag / 8) ||
+            s->prefix[0] ||
             (s->prefix[2] && s->prefix[2] != dt_X86_PREFIX_OPSIZE)) {
             return FD_FT_NO_MATCH;
         }

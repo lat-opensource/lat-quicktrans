@@ -285,6 +285,21 @@ int fd_decode_mem_addr(FDState *s, dt_cs_x86_op *opnd,
         case 1: opnd->mem.disp = (int8_t)fd_read_imm8(s); break;
         case 2: opnd->mem.disp = (int32_t)fd_read_imm32(s); break;
         }
+    } else {
+        static const int bases[8] = { 3, 3, 5, 5, 6, 7, 5, 3 };
+        static const int indices[4] = { 6, 7, 6, 7 };
+        base = bases[rm_raw];
+        if (rm_raw < 4) {
+            index = indices[rm_raw];
+        }
+        if (mod == 0 && rm_raw == 6) {
+            base = -1;
+            opnd->mem.disp = (uint16_t)fd_read_imm16(s);
+        } else if (mod == 1) {
+            opnd->mem.disp = (int8_t)fd_read_imm8(s);
+        } else if (mod == 2) {
+            opnd->mem.disp = (int16_t)fd_read_imm16(s);
+        }
     }
     if (base >= 0) {
         opnd->mem.base = fd_reg(base, s->aflag == 64 ? 64 : s->aflag);
@@ -885,7 +900,8 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
 
     /* ----- XLATB (0xd7) ----- */
     case 0xd7:
-        if (s->aflag == 16 || s->prefix[0] || s->prefix[1] ||
+        if (!fd_xlat_address_supported(s->prefix[1], s->aflag / 8) ||
+            s->prefix[0] ||
             (s->prefix[2] && s->prefix[2] != dt_X86_PREFIX_OPSIZE)) {
             return 0;
         }
@@ -966,36 +982,7 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
         mem_op->avx_bcast = dt_X86_AVX_BCAST_INVALID;
         mem_op->avx_zero_opmask = 0;
 
-        int base = rm, index = -1, scale = 0, havesib = 0;
-        if (s->aflag == 64 || s->aflag == 32) {
-            if (rm_raw == 4) {
-                int sib = fd_read_byte(s);
-                if (sib < 0) return 0;
-                scale = (sib >> 6) & 3;
-                index = ((sib >> 3) & 7) | s->rex_x;
-                if (index == 4) index = -1;
-                base = (sib & 7) | s->rex_b;
-                havesib = 1;
-            }
-            switch (mod_val) {
-            case 0:
-                if ((base & 7) == 5) {
-                    if (s->aflag == 64 && !havesib)
-                        mem_op->mem.base = dt_X86_REG_RIP;
-                    mem_op->mem.disp = (int32_t)fd_read_imm32(s);
-                    base = -1;
-                }
-                break;
-            case 1: mem_op->mem.disp = (int8_t)fd_read_imm8(s); break;
-            case 2: mem_op->mem.disp = (int32_t)fd_read_imm32(s); break;
-            }
-        }
-        if (base >= 0)
-            mem_op->mem.base = fd_reg(base, s->aflag == 64 ? 64 : s->aflag);
-        if (index >= 0)
-            mem_op->mem.index = fd_reg(index, s->aflag == 64 ? 64 : s->aflag);
-        mem_op->mem.scale = 1 << scale;
-        return 1;
+        return fd_decode_mem_addr(s, mem_op, mod_val, rm_raw, NULL, NULL) >= 0;
     }
 
     /* ----- MOV r/m, Sreg (0x8c) / MOV Sreg, r/m16 (0x8e) ----- */
@@ -1067,51 +1054,8 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
         info->x86.operands[1].avx_bcast   = dt_X86_AVX_BCAST_INVALID;
         info->x86.operands[1].avx_zero_opmask = 0;
 
-        int base = rm;
-        int index = -1;
-        int scale = 0;
-        int havesib = 0;
-
-        if (s->aflag == 64 || s->aflag == 32) {
-            if (rm_raw == 4) {
-                int sib = fd_read_byte(s);
-                if (sib < 0) return 0;
-                scale = (sib >> 6) & 3;
-                index = ((sib >> 3) & 7) | s->rex_x;
-                if (index == 4)
-                    index = -1;
-                base  = (sib & 7) | s->rex_b;
-                havesib = 1;
-            }
-
-            switch (mod_val) {
-            case 0:
-                if ((base & 7) == 5) {
-                    if (s->aflag == 64 && !havesib) {
-                        info->x86.operands[1].mem.base = dt_X86_REG_RIP;
-                        info->x86.operands[1].mem.disp = (int32_t)fd_read_imm32(s);
-                    } else {
-                        info->x86.operands[1].mem.disp = (int32_t)fd_read_imm32(s);
-                    }
-                    base = -1;
-                }
-                break;
-            case 1:
-                info->x86.operands[1].mem.disp = (int8_t)fd_read_imm8(s);
-                break;
-            case 2:
-                    info->x86.operands[1].mem.disp = (int32_t)fd_read_imm32(s);
-                break;
-            }
-        }
-
-        if (base >= 0)
-            info->x86.operands[1].mem.base = fd_reg(base, s->aflag == 64 ? 64 : s->aflag);
-        if (index >= 0)
-            info->x86.operands[1].mem.index = fd_reg(index, s->aflag == 64 ? 64 : s->aflag);
-        info->x86.operands[1].mem.scale = 1 << scale;
-
-        return 1;
+        return fd_decode_mem_addr(s, &info->x86.operands[1], mod_val,
+                                  rm_raw, NULL, NULL) >= 0;
     }
 
     /* ----- MOV reg, imm (0xb0-0xbf) ----- */

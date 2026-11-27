@@ -13,6 +13,25 @@
 #include "latx-disassemble-trace.h"
 #include "fast-template.h"
 
+static inline bool fd_xlat_address_supported(unsigned segment, unsigned addr_bytes)
+{
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    return addr_bytes == 2 || addr_bytes == 4 || addr_bytes == 8;
+#else
+    return !segment && (addr_bytes == 4 || addr_bytes == 8);
+#endif
+}
+
+/* ENTER uses the stack segment regardless of segment/address overrides. */
+static inline bool fd_enter_ignored_prefix(unsigned group1, bool code64)
+{
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    return code64 && !group1;
+#else
+    return false;
+#endif
+}
+
 /* Decode context shared with SSE decoder */
 typedef struct {
     const uint8_t *code;

@@ -4684,6 +4684,11 @@ const FastTemplateDesc *fast_template_find_decoded(
             info->bytes[2] == 0 && info->bytes[3] == 1) {
             return &fast_templates[FT_ENTER_ZERO_LEVEL1];
         }
+        if (fd_enter_ignored_prefix(info->x86.prefix[0],
+                info->x86.addr_size == 8 || (info->x86.addr_size == 4 &&
+                info->x86.prefix[3] == dt_X86_PREFIX_ADDRSIZE))) {
+            return &fast_templates[opsize && !(info->x86.rex & 8) ? FT_ENTER16 : FT_ENTER];
+        }
         if (opsize && len == 5) {
             return &fast_templates[FT_ENTER16];
         }
@@ -5102,8 +5107,8 @@ const FastTemplateDesc *fast_template_find_decoded(
                &fast_templates[FT_CWD] : &fast_templates[FT_CDQ];
     }
     if (opcode0 == 0xd7 && info->id == dt_X86_INS_XLATB &&
-        (info->x86.addr_size == 4 || info->x86.addr_size == 8) &&
-        info->x86.prefix[0] == 0 && info->x86.prefix[1] == 0 &&
+        fd_xlat_address_supported(info->x86.prefix[1], info->x86.addr_size) &&
+        info->x86.prefix[0] == 0 &&
         (info->x86.prefix[2] == 0 ||
          info->x86.prefix[2] == dt_X86_PREFIX_OPSIZE)) {
         return &fast_templates[FT_XLATB];

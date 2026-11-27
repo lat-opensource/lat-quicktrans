@@ -31,7 +31,7 @@ static inline bool ft_store_address_needs_no_scratch(const FastTemplateFields *f
 
     /* A native-width base+small-displacement address emits no instructions.
      * Its GPR base cannot alias the temporary value register. */
-    return !fields->addr32 && fields->segment < 0 &&
+    return !fields->addr16 && !fields->addr32 && fields->segment < 0 &&
            ft_fits_simm12(fields->disp) &&
            ft_base_from_modrm_sib(fields, &base);
 }

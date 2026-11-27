@@ -1077,7 +1077,8 @@ bool fast_template_fill_fields_from_info(const FastTemplateDesc *tmpl,
     fields->atomic_no_barrier = false;
     fields->direct_float_result = false;
     fields->direct_float_xx = false;
-    fields->addr32 = info->x86.prefix[3] == 0x67;
+    fields->addr16 = info->x86.addr_size == 2;
+    fields->addr32 = info->x86.addr_size == 4;
     fields->addr64 = info->x86.addr_size == 8;
     fields->skip_flags = !flags_live;
     fields->omit_zext32 = false;

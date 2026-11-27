@@ -810,6 +810,7 @@ typedef struct FastTemplateFields {
     bool instptn_skip;
     bool direct_float_result;
     bool direct_float_xx;
+    bool addr16;
     bool addr32;
     bool addr64;
     bool skip_flags;
