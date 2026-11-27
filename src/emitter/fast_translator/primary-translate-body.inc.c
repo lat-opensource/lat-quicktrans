@@ -68,6 +68,10 @@ retry_decode:
     bool rsp_merge_enabled;
 #endif
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* AOT indexes serial and parallel blocks separately. Only split a LOCK
+     * update when both the CPU and this block permit serial execution. */
+    const bool serial_aot = option_aot && !close_latx_parallel &&
+        !((env_cpu(env)->tcg_cflags | tb_cflags(tb)) & CF_PARALLEL);
     uint8_t fetch_cache[15];
     target_ulong fetch_cache_pc = 0;
     int fetch_cache_len = 0;
@@ -314,6 +318,20 @@ retry_decode:
         fields->atomic_no_barrier = ft_block_serial_rmw(tb, fields);
 #else
         fields->atomic_no_barrier = atomic_no_barrier;
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        if (serial_aot && fields->prefix0 == dt_X86_PREFIX_LOCK &&
+            fields->modrm_mod != 3) {
+            switch (fields->id) {
+            case dt_X86_INS_ADC: case dt_X86_INS_SUB: case dt_X86_INS_SBB:
+            case dt_X86_INS_AND: case dt_X86_INS_OR: case dt_X86_INS_XOR:
+            case dt_X86_INS_INC: case dt_X86_INS_DEC: case dt_X86_INS_NOT:
+            case dt_X86_INS_NEG: case dt_X86_INS_BTC: case dt_X86_INS_BTR:
+            case dt_X86_INS_BTS:
+                fields->atomic_no_barrier = true;
+                break;
+            }
+        }
+#endif
 #endif
 #if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
         /* POPF can enable TF inside this TB, after the entry check above. */
