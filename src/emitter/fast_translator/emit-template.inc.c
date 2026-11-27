@@ -9,16 +9,12 @@
 static void ft_emit_reciprocal_estimate(uint32_t **out, uint32_t opcode,
                                         int dst, int src)
 {
-#ifdef QUICKTRANS_LATU
     /* x86 RCP/RSQRT raise no SIMD exceptions. Mask traps for the host
      * operation, then restore its caller's sticky flags, causes and enables. */
     FT_LA_MOVFCSR2GR_EMIT(out, la_t0, 0);
     FT_LA_MOVGR2FCSR_EMIT(out, 1, la_zero);
-#endif
     ft_emit_raw(out, ft_gpr2_rd_rj(opcode, dst, src));
-#ifdef QUICKTRANS_LATU
     FT_LA_MOVGR2FCSR_EMIT(out, 0, la_t0);
-#endif
 }
 
 /* Emit a boolean condition from the preserved operands of an instptn head. */
