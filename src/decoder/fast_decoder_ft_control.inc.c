@@ -34,6 +34,18 @@ static inline FastDecoderFTMatch fd_ft_try_control(FDState *s,
                                                    uint64_t address,
                                                    FastDecodedFT *decoded)
 {
+    if (two_byte && (opcode1 == 0x20 || opcode1 == 0x22)) {
+        int modrm = fd_read_byte(s);
+        if (modrm < 0) {
+            return FD_FT_REJECT;
+        }
+        fd_ft_init_fields(&decoded->fields, FT_MOV_CR, s, address,
+                          opcode0, opcode1, dt_X86_INS_MOV);
+        /* The control-register encodings ignore ModRM.mod. */
+        ft_fields_set_modrm(&decoded->fields, modrm | 0xc0);
+        return fd_ft_finish_match(decoded, s, FT_MOV_CR, true);
+    }
+
     if (!two_byte && ((opcode0 >= 0xe4 && opcode0 <= 0xe7) ||
                       (opcode0 >= 0xec && opcode0 <= 0xef))) {
         int id = (opcode0 == 0xe4 || opcode0 == 0xe5 ||
@@ -436,7 +448,7 @@ static inline FastDecoderFTMatch fd_ft_try_control(FDState *s,
     }
 
     if (two_byte && opcode1 == 0x18 && s->prefix[0] == 0 &&
-        s->prefix[2] == 0) {
+        (s->prefix[2] == 0 || s->prefix[2] == dt_X86_PREFIX_OPSIZE)) {
         FastTemplateKind kind;
         int id;
 

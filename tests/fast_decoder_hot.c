@@ -565,6 +565,10 @@ static void test_prefetch(void)
     CHECK(!matched, "PREFETCH register form must reject");
     decoded = decode(opsize_prefix, sizeof(opsize_prefix), 0x1000, &matched);
     CHECK(!matched, "PREFETCH with 66 prefix must reject");
+    const uint8_t nta[] = { 0x66, 0x0f, 0x18, 0x04, 0x24 };
+    decoded = decode(nta, sizeof(nta), 0x1000, &matched);
+    CHECK(matched && decoded.fields.kind == FT_PREFETCHNTA &&
+          decoded.fields.size == sizeof(nta), "data16 PREFETCHNTA");
 }
 
 static void test_legacy_nop_instructions(void)
@@ -2729,6 +2733,43 @@ static void test_wbinvd(void)
           "wrong WBINVD instruction size");
 }
 
+static void test_control_register_move(void)
+{
+    /* ModRM.mod is ignored, so rm=4 does not consume a SIB byte. */
+    const uint8_t insn[] = {0x45, 0x0f, 0x20, 0x04};
+    int matched;
+    FastDecodedFT f = decode(insn, sizeof(insn), 0x1000, &matched);
+    CHECK(matched && f.fields.kind == FT_MOV_CR && f.is_tb_ending &&
+          f.fields.modrm_reg_index == 8 && f.fields.modrm_rm_index == 12 &&
+          f.fields.size == sizeof(insn), "MOV from CR8 to R12");
+}
+
+static void test_invpcid(void)
+{
+    const uint8_t mem[] = {0x66, 0x45, 0x0f, 0x38, 0x82, 0x4c, 0x24, 8};
+    const uint8_t reg[] = {0x66, 0x0f, 0x38, 0x82, 0xc1};
+    const uint8_t no_prefix[] = {0x0f, 0x38, 0x82, 1};
+    int matched;
+    FastDecodedFT f = decode(mem, sizeof(mem), 0x1000, &matched);
+    CHECK(matched && f.fields.kind == FT_INVPCID && f.is_tb_ending &&
+          f.fields.id == dt_X86_INS_INVPCID && f.fields.size == sizeof(mem) &&
+          f.fields.modrm_reg == 1 && f.fields.disp == 8,
+          "INVPCID must decode the extended register and memory operand");
+    const uint8_t addr16[] = {0x67, 0x66, 0x0f, 0x38, 0x82, 0x86, 0x34, 0x12};
+    f = decode32(addr16, sizeof(addr16), 0x1000, &matched);
+    CHECK(matched && f.fields.kind == FT_INVPCID && !f.fields.addr32 &&
+          f.fields.disp == 0x1234 && f.fields.size == sizeof(addr16),
+          "INVPCID with 16-bit addressing uses a disp16");
+    decode32(addr16, sizeof(addr16) - 1, 0x1000, &matched);
+    CHECK(!matched, "truncated INVPCID disp16");
+    decode(mem, sizeof(mem) - 1, 0x1000, &matched);
+    CHECK(!matched, "truncated INVPCID displacement");
+    decode(reg, sizeof(reg), 0x1000, &matched);
+    CHECK(!matched, "INVPCID requires a memory descriptor");
+    decode(no_prefix, sizeof(no_prefix), 0x1000, &matched);
+    CHECK(!matched, "INVPCID requires the operand-size prefix");
+}
+
 static void test_invlpg(void)
 {
     static const uint8_t mem[] = {
@@ -3373,6 +3414,8 @@ int main(void)
     test_rsm();
     test_invd();
     test_wbinvd();
+    test_invpcid();
+    test_control_register_move();
     test_invlpg();
     test_rdpmc();
     test_rdmsr();

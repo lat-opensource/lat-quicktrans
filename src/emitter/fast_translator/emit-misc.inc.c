@@ -330,7 +330,8 @@ static int ft_emit_prefetch_read_template(const FastTemplateFields *fields,
         return 0;
     }
     if (fields->modrm_mod == 3 || fields->modrm_reg != modrm_reg ||
-        fields->prefix0 != 0 || fields->prefix2 != 0 ||
+        fields->prefix0 != 0 ||
+        (fields->prefix2 != 0 && fields->prefix2 != dt_X86_PREFIX_OPSIZE) ||
         !ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
         return 0;
     }

@@ -1619,6 +1619,11 @@ static const FastTemplateRuntimeInfo ft_template_runtime_table[FT_KIND_COUNT] = 
     [FT_RSM] = { .terminal_exit = true },
     [FT_XSETBV] = { .terminal_exit = true },
     [FT_CLTS] = { .terminal_exit = true },
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    [FT_MOV_SEG_RM] = { .terminal_exit = true },
+#endif
+    [FT_MOV_CR] = { .terminal_exit = true },
+    [FT_INVPCID] = { .terminal_exit = true },
     [FT_INVLPG] = { .terminal_exit = true },
     [FT_WRMSR] = { .terminal_exit = true },
     [FT_HELPER_GPF] = { .terminal_exit = true },
@@ -2513,6 +2518,8 @@ static bool ft_insn_may_fault(const FastTemplateFields *fields)
     case FT_RDMSR:
     case FT_WRMSR:
     case FT_RDPMC:
+    case FT_MOV_CR:
+    case FT_INVPCID:
     case FT_INVLPG:
     case FT_LGDT:
     case FT_LIDT:

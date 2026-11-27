@@ -224,6 +224,7 @@ static int ft_emit_direct_link_exit(TranslationBlock *tb, uint32_t **out,
 static bool ft_template_is_helper(FastTemplateKind kind)
 {
     switch (kind) {
+    case FT_INVPCID:
     case FT_LAR:
     case FT_LSL:
     case FT_VERR:
@@ -271,7 +272,8 @@ static bool ft_template_is_helper(FastTemplateKind kind)
 
 static bool ft_template_primary_helper_allowed(FastTemplateKind kind)
 {
-    return kind == FT_LAR ||
+    return kind == FT_INVPCID ||
+           kind == FT_LAR ||
            kind == FT_LSL ||
            kind == FT_VERR ||
            kind == FT_VERW ||

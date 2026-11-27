@@ -3150,6 +3150,16 @@ const FastTemplateDesc fast_templates[FT_KIND_COUNT] = {
         { 0, 0, 0, 0x0f, 0x09, 0, { 0 }, { 0 },
           -1, -1, -1, 0, -1, 0, dt_X86_INS_WBINVD, FT_WBINVD,
           FT_TM_CONSTRAINTS_DECLARED, 0, -1 },
+    [FT_MOV_CR] =
+        { 0, 0, 0, 0x0f, 0x20, 0, { 0 }, { 0 },
+          -1, -1, -1, 0, -1, 0, dt_X86_INS_MOV, FT_MOV_CR,
+          FT_TM_CONSTRAINTS_DECLARED | FT_TM_MODRM_REG_ONLY, 0, -1 },
+    [FT_INVPCID] =
+        { 5, 0, dt_X86_PREFIX_OPSIZE, 0x0f, 0x82, 1,
+          { 0x66, 0x0f, 0x38, 0x82, 0 }, { 0xff, 0xff, 0xff, 0xff, 0xc0 },
+          -1, 0, -1, 0, -1, 0, dt_X86_INS_INVPCID, FT_INVPCID,
+          FT_TM_CONSTRAINTS_DECLARED | FT_TM_MODRM_MEM_ONLY,
+          FT_TM_ADDR_RIP | FT_TM_ADDR_BASE | FT_TM_ADDR_LEA | FT_TM_ADDR_SEGMENT },
     [FT_INVLPG] =
         { 0, 0, 0, 0x0f, 0x01, 0, { 0 }, { 0 },
           -1, 0x38, -1, 0, -1, 0, dt_X86_INS_INVLPG, FT_INVLPG,

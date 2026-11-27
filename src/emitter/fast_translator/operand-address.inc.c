@@ -306,6 +306,21 @@ static bool ft_emit_mem_addr(uint32_t **out, const FastTemplateFields *fields,
     const int tmp0 = ft_addr_scratch0();
     const int tmp1 = ft_addr_scratch1();
 
+    if (fields->addr64 && fields->segment >= 0 &&
+        fields->modrm_mod == 0 && fields->modrm_rm == 5) {
+        target_ulong next = fields->address + fields->size;
+        if (!ft_emit_guest_addr(out, tmp0, next + fields->disp)) {
+            return false;
+        }
+        if (fields->segment == R_FS || fields->segment == R_GS) {
+            ft_emit_load_env(out, tmp1, offsetof(CPUX86State, segs[fields->segment].base),
+                             FT_LA_OPCODE_LD_D);
+            FT_LA_ADD_D_EMIT(out, tmp0, tmp0, tmp1);
+        }
+        *addr_reg = tmp0;
+        return true;
+    }
+
     if (fields->addr32) {
         FastTemplateFields offset_fields = *fields;
         int offset_reg;

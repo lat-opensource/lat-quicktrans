@@ -1173,6 +1173,41 @@ static FastDecoderFTMatch fd_ft_try_sse_three_byte(FDState *s,
         return FD_FT_NO_MATCH;
     }
 
+    if (opcode1 == 0x38 && opcode2 == 0x82) {
+        if (s->prefix[0]) {
+            return FD_FT_REJECT;
+        }
+        fd_ft_init_fields(&decoded->fields, FT_INVPCID, s, address,
+                          opcode0, opcode2, dt_X86_INS_INVPCID);
+        if (s->aflag == 16) {
+            int modrm = fd_read_byte(s);
+            if (modrm < 0) {
+                return FD_FT_REJECT;
+            }
+            ft_fields_set_modrm(&decoded->fields, modrm);
+            int mod = modrm >> 6;
+            if (mod == 1) {
+                int disp = fd_read_byte(s);
+                if (disp < 0) {
+                    return FD_FT_REJECT;
+                }
+                decoded->fields.disp = (int8_t)disp;
+            } else if (mod == 2 || (modrm & 0xc7) == 6) {
+                if (s->code_size - s->pos < 2) {
+                    return FD_FT_REJECT;
+                }
+                decoded->fields.disp = (int16_t)fd_ft_read_u16(s->code + s->pos);
+                s->pos += 2;
+            }
+        } else if (!fd_ft_read_modrm(s, &decoded->fields)) {
+            return FD_FT_REJECT;
+        }
+        if (decoded->fields.modrm_mod == 3) {
+            return FD_FT_REJECT;
+        }
+        return fd_ft_finish_match(decoded, s, FT_INVPCID, true);
+    }
+
     if (opcode1 == 0x3a) {
         if (!fd_ft_sse3a_opcode_info(opcode2, s->rex_w, &kind, &id,
                                      &has_imm8)) {
