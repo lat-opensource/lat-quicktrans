@@ -5,18 +5,19 @@ from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 src=(root/'src/emitter/fast_translator/emit-alu.inc.c').read_text()
 a=src.index('static bool ft_emit_logic_imm_reg(')
-b=src.index('static bool ft_emit_alu_template(',a)
+b=src.index('\n}', src.index('static bool ft_emit_addsub_imm_reg(',a))+2
 helper=src[a:b]
 header = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
-enum {FT_ALU_AND,FT_ALU_ADD,FT_ALU_SUB,FT_ALU_OR,FT_ALU_XOR,FT_ALU_FORM_ACC_IMM,FT_ALU_FORM_RM_IMM,FT_ALU_FORM_RM_R,dt_X86_PREFIX_LOCK=0xf0,GPR_NUM=16,rax_index=0,la_zero=31};
-typedef struct {int alu_op,alu_width,alu_form,modrm_mod,rm,prefix0;bool skip_flags;int64_t imm;} FastTemplateFields;
+enum {FT_ALU_AND,FT_ALU_ADD,FT_ALU_SUB,FT_ALU_OR,FT_ALU_XOR,FT_ALU_FORM_ACC_IMM,FT_ALU_FORM_RM_IMM,FT_ALU_FORM_RM_R,dt_X86_PREFIX_LOCK=0xf0,GPR_NUM=16,rax_index=0,la_t2=24,la_zero=31,FT_PATTERN_SAVE_RESULT=1};
+typedef struct {int alu_op,alu_width,alu_form,modrm_mod,rm,prefix0,pattern_inputs;bool skip_flags;int64_t imm;} FastTemplateFields;
 static uint64_t r[32];static int n;
 #define ft_modrm_rm_index(f) ((f)->rm)
 #define ft_gpr(x) (x)
+#define ft_omit_gpr_zext32(f) false
 static uint64_t bits(int hi,int lo) {assert(hi>=lo&&hi<64&&lo>=0);return (UINT64_MAX>>(63-hi)) & (UINT64_MAX<<lo);}
 #define FT_LA_ANDI_EMIT(out,d,s,i) do {assert((uint64_t)(i)<=4095);r[d]=r[s]&(i);n++;(*out)++;} while(0)
 #define FT_LA_BSTRPICK_D_EMIT(out,d,s,h,l) do {r[d]=(r[s]&bits(h,l))>>(l);n++;(*out)++;} while(0)
@@ -41,12 +42,19 @@ int main(void) {
   bool ok=logic?ft_emit_logic_imm_reg(&out,&f):ft_emit_addsub_imm_reg(&out,&f);
   int64_t addend=op==FT_ALU_ADD?f.imm:-f.imm;
   uint64_t imm=w==32?(uint32_t)f.imm:(uint64_t)f.imm;
-  bool eligible=EXPECT_LOCAL && flags && w>=32 && (form==0 || (form==1&&!mem&&dst<16)) && (logic?imm<=4095:ft_fits_simm12(addend));
+  bool latu_user=false;
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+  latu_user=true;
+#endif
+  bool eligible=EXPECT_LOCAL && flags && (w>=32 || (latu_user && w==16)) && (form==0 || (form==1&&!mem&&dst<16)) && (logic?imm<=4095:ft_fits_simm12(addend));
   assert(ok==eligible);
   if(ok) {
    uint64_t expected=op==FT_ALU_ADD?value+(uint64_t)f.imm:op==FT_ALU_SUB?value-(uint64_t)f.imm:op==FT_ALU_OR?value|imm:value^imm;
    if(w==32)expected=(uint32_t)expected;
-   assert(r[dst]==expected);assert(n==(w==32?2:1));hits++;
+   if(w==16)expected=(value & ~UINT64_C(65535)) | (uint16_t)expected;
+   int words=(w==32 || (w==16 && !logic)) ? 2 : 1;
+   if(latu_user && w==32 && f.imm==0)words=1;
+   assert(r[dst]==expected);assert(n==words);hits++;
   } else {assert(n==0&&out==code);if(dst<16)assert(r[dst]==value);}
   cases++;
  }
@@ -57,5 +65,5 @@ with tempfile.TemporaryDirectory() as d:
     c=Path(d)/'test.c';c.write_text(header+helper+main)
     for label,flags in [('lats',['-DCONFIG_SOFTMMU=1','-DEXPECT_LOCAL=1']),('latu',['-DCONFIG_SOFTMMU=1','-DQUICKTRANS_LATU=1','-DEXPECT_LOCAL=1']),('latu-native',['-DQUICKTRANS_LATU=1','-DEXPECT_LOCAL=1']),('user',['-DEXPECT_LOCAL=0'])]:
         exe=Path(d)/label
-        subprocess.run([os.environ.get('CC','cc'),'-std=c99','-O2','-Werror','-fsanitize=undefined',*flags,str(c),'-o',str(exe)],check=True)
+        subprocess.run([os.environ.get('CC','cc'),'-std=c99','-O2','-Werror','-fsanitize=undefined','-fsanitize-undefined-trap-on-error',*flags,str(c),'-o',str(exe)],check=True)
         subprocess.run([str(exe)],check=True)
