@@ -519,8 +519,7 @@ static int ft_emit_crc32_template(const FastTemplateFields *fields,
          (ft_rex_w(fields) || fields->prefix2 != dt_X86_PREFIX_OPSIZE)) ||
         (width == 32 &&
          (ft_rex_w(fields) || fields->prefix2 == dt_X86_PREFIX_OPSIZE)) ||
-        (width == 64 &&
-         (!ft_rex_w(fields) || fields->prefix2 == dt_X86_PREFIX_OPSIZE)) ||
+        (width == 64 && !ft_rex_w(fields)) ||
         (width == 8 && fields->prefix2 == dt_X86_PREFIX_OPSIZE)) {
         return 0;
     }
