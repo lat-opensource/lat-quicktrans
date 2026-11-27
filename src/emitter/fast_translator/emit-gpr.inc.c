@@ -1624,8 +1624,7 @@ static int ft_emit_not_template(const FastTemplateFields *fields, TranslationBlo
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
         if (fields->modrm_mod != 3 && fields->atomic_no_barrier &&
-            width < 32 &&
-            ft_can_store_private_lock_width(width)) {
+            (option_aot || (width < 32 && ft_can_store_private_lock_width(width)))) {
             return ft_emit_unary_memory(&out, fields, pc, width,
                                         dt_X86_INS_NOT) ? out - code : 0;
         }
@@ -1878,7 +1877,8 @@ static int ft_emit_neg_template(const FastTemplateFields *fields, TranslationBlo
         }
         bool unlocked = fields->prefix0 != dt_X86_PREFIX_LOCK;
 #ifdef QUICKTRANS_LATU
-        unlocked |= fields->atomic_no_barrier && ft_can_store_private_lock_width(width);
+        unlocked |= fields->atomic_no_barrier &&
+                    (option_aot || ft_can_store_private_lock_width(width));
 #elif defined(CONFIG_SOFTMMU)
         unlocked |= ft_is_serial_lock(fields);
 #endif
@@ -2052,6 +2052,16 @@ static int ft_emit_inc_dec_template(const FastTemplateFields *fields, Translatio
     bool is_64;
     bool is_16;
 
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    if (option_aot && fields->atomic_no_barrier &&
+        fields->prefix0 == dt_X86_PREFIX_LOCK && fields->modrm_mod != 3) {
+        int width = fields->kind == FT_INC_RM8 || fields->kind == FT_DEC_RM8 ? 8 :
+                    ft_rex_w(fields) ? 64 :
+                    fields->prefix2 == dt_X86_PREFIX_OPSIZE ? 16 : 32;
+        return ft_emit_unary_memory(&out, fields, pc, width, fields->id) ?
+               out - code : 0;
+    }
+#endif
     switch (fields->kind) {
     case FT_INC_RM32:
     case FT_DEC_RM32:

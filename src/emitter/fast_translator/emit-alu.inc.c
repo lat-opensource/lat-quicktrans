@@ -972,7 +972,7 @@ static uint32_t ft_alu_mem_imm_opcode(const FastTemplateFields *fields,
     }
 }
 
-/* Commit flags only after a non-LOCK memory destination has been written.
+/* Commit flags only after the memory destination has been written.
  * A store fault must retain the input CF for signal return and retry.
  * Keep the address and both inputs live instead of recalculating an address
  * that can overwrite the flag operands in t0/t1. */
@@ -1054,6 +1054,14 @@ static bool ft_emit_alu_template(uint32_t **out,
         return false;
     }
     if (fields->prefix0 == dt_X86_PREFIX_LOCK) {
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        if (option_aot && fields->atomic_no_barrier) {
+            return fields->modrm_mod != 3 &&
+                   (fields->alu_form == FT_ALU_FORM_RM_R ||
+                    fields->alu_form == FT_ALU_FORM_RM_IMM) &&
+                   ft_emit_memory_alu(out, fields, pc);
+        }
+#endif
         return ft_emit_locked_alu(out, fields, pc);
     }
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
