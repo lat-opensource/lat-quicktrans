@@ -8,7 +8,7 @@
  * No old GHBR result, machine-code scan or cross-TB state is consumed.
  * Translation overhead has not been measured.
  */
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
 _Static_assert(GPR_NUM > 0 && GPR_NUM < 32, "GPR demand mask width");
 #define FT_GPR_HIGH_ALL ((UINT32_C(1) << GPR_NUM) - 1)
 
@@ -90,19 +90,32 @@ static bool ft_gpr_high_32_info(const FastTemplateFields *f,
         case FT_SHIFT_RM_IMM8:
         case FT_SHIFT_RM_ONE:
         case FT_SHIFT_RM_CL:
-            /* Only r32 rotates. Every count, including zero, writes r32;
+            /* Register rotates and, on LATS, ordinary register shifts;
              * read CL before a possibly aliased ECX destination is updated.
              * RCL/RCR's nonzero result store also copies its temporary and
              * cannot be deleted. Its CL pre-clear is independent instead. */
-            if (f->modrm_mod != 3 || f->modrm_reg > 3 ||
+            if (f->modrm_mod != 3 ||
+#ifdef CONFIG_SOFTMMU
+                f->modrm_reg == 6 ||
+#else
+                f->modrm_reg > 3 ||
+#endif
                 f->opcode0 != (f->kind == FT_SHIFT_RM_IMM8 ? 0xc1 :
                                f->kind == FT_SHIFT_RM_ONE ? 0xd1 : 0xd3)) {
                 return false;
             }
             dst = ft_modrm_rm_index(f);
+#ifdef CONFIG_SOFTMMU
+            /* A zero effective count can bypass writeback. Do not use
+             * such a rotate to prove that a previous high half is dead. */
+            if ((f->kind == FT_SHIFT_RM_CL && f->modrm_reg < 4) ||
+                (f->kind == FT_SHIFT_RM_IMM8 && !(f->imm & 31))) {
+                return false;
+            }
+#endif
             if (f->kind == FT_SHIFT_RM_CL) {
                 *can_omit = true;
-            } else if (f->modrm_reg < 2) {
+            } else if (f->modrm_reg < 2 || f->modrm_reg >= 4) {
                 /* Immediate-zero ROL/ROR can omit their sole high clear
                  * only through the matching ordinary-TB zero-code policy.
                  */
@@ -123,6 +136,7 @@ static bool ft_gpr_high_32_info(const FastTemplateFields *f,
             dst = ft_modrm_rm_index(f);
             *can_omit = true;
             break;
+#ifndef CONFIG_SOFTMMU
         case FT_MOVD_RM32_MMX:
             /* LATU's separate MMX entry only updates env.mode_fpu; it does
              * not observe GPR highs, call a helper or change guest flags. */
@@ -133,6 +147,7 @@ static bool ft_gpr_high_32_info(const FastTemplateFields *f,
             dst = ft_modrm_rm_index(f);
             *can_omit = true;
             break;
+#endif
         case FT_CWDE:
             dst = rax_index;
             *can_omit = true;
@@ -165,6 +180,11 @@ static bool ft_gpr_high_32_info(const FastTemplateFields *f,
 validate:
     /* Reject unrecognized kinds/forms before checking combination metadata.
      * Every successful path still passes the original safety checks. */
+#ifdef CONFIG_SOFTMMU
+    if (f->pattern_inputs) {
+        return false;
+    }
+#endif
     if (!meta || meta->terminal_exit || f->segment >= 0 || ft_rex_w(f) ||
         f->prefix0 == dt_X86_PREFIX_LOCK ||
         f->prefix2 == dt_X86_PREFIX_OPSIZE || f->instptn_skip ||
@@ -200,4 +220,4 @@ static void ft_analyze_gpr_high_step(FastTemplateFields *f,
     f->omit_zext32 = can_omit && !(*need_hi & write32);
     *need_hi &= ~write32;
 }
-#endif /* QUICKTRANS_LATU && !CONFIG_SOFTMMU */
+#endif /* QUICKTRANS_LATU || CONFIG_SOFTMMU */

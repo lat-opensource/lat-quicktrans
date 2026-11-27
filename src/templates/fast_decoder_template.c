@@ -3169,6 +3169,18 @@ const FastTemplateDesc fast_templates[FT_KIND_COUNT] = {
         { 0, 0, 0, 0x0f, 0x30, 0, { 0 }, { 0 },
           -1, -1, -1, 0, -1, 0, dt_X86_INS_WRMSR, FT_WRMSR,
           FT_TM_CONSTRAINTS_DECLARED, 0, -1 },
+    [FT_CLAC] =
+        { 0, 0, 0, 0x0f, 0x01, 0, { 0x0f, 0x01, 0xca },
+          { 0xff, 0xff, 0xff }, -1, 0x08, -1, 0, -1, 0,
+          dt_X86_INS_CLAC, FT_CLAC,
+          FT_TM_CONSTRAINTS_DECLARED | FT_TM_MODRM_REG_EXT_VALID,
+          FT_TM_ADDR_REG, 1 },
+    [FT_STAC] =
+        { 0, 0, 0, 0x0f, 0x01, 0, { 0x0f, 0x01, 0xcb },
+          { 0xff, 0xff, 0xff }, -1, 0x08, -1, 0, -1, 0,
+          dt_X86_INS_STAC, FT_STAC,
+          FT_TM_CONSTRAINTS_DECLARED | FT_TM_MODRM_REG_EXT_VALID,
+          FT_TM_ADDR_REG, 1 },
     [FT_SWAPGS] =
         { 0, 0, 0, 0x0f, 0x01, 0, { 0x0f, 0x01, 0xf8 },
           { 0xff, 0xff, 0xff }, -1, 0x38, -1, 0, -1, 0,

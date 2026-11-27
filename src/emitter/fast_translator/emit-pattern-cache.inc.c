@@ -63,7 +63,9 @@ static bool ft_inst_pattern_key(const FastTemplateFields *fields,
 {
     uint64_t meta;
 
-    if (fields->alu_op == FT_ALU_NONE || fields->segment >= 0) {
+    /* The compact ALU key has no slot for a preceding CMP immediate. */
+    if (fields->pattern_inputs == FT_PATTERN_CMP_IMM ||
+        fields->alu_op == FT_ALU_NONE || fields->segment >= 0) {
         return false;
     }
     if (fields->alu_form != FT_ALU_FORM_ACC_IMM &&
@@ -154,6 +156,11 @@ static int emit_template_fields(const FastTemplateFields *fields,
     }
 
     words = emit_template_fields_uncached(fields, tb, pc, code);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && defined(HAMT_HAS_DMW_DA)
+    if (ft_requires_da_helper) {
+        return words;
+    }
+#endif
     if (words > 0 && words <= FT_INST_PATTERN_MAX_WORDS) {
 #ifdef QUICKTRANS_INST_PATTERN_STATS
         if (ft_inst_pattern_table.keys[index]) {

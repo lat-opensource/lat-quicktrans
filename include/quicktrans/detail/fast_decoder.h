@@ -63,6 +63,7 @@ dt_x86_reg fd_reg_xmm_export(int num);
 dt_x86_reg fd_reg_mmx_export(int num);
 dt_x86_reg fd_reg_by_size(int num, int size_bits);
 int fd_decode_mem_addr_s(FDState *s, void *opnd, int mod_val, int rm_raw);
+void fd_set_segment_s(FDState *s, void *opnd);
 int fd_decode_mem_addr(FDState *s, dt_cs_x86_op *opnd, int mod, int rm,
                        int *out_base, int *out_index);
 

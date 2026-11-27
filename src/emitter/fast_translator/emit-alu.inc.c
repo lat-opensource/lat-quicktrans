@@ -671,14 +671,47 @@ static bool ft_emit_addsub_imm_reg(uint32_t **out,
 #endif
 }
 
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
+/* Choose a single immediate instruction when the result flags are dead. */
+static uint32_t ft_alu_mem_imm_opcode(const FastTemplateFields *fields,
+                                      int64_t *imm)
+{
+    int width = fields->alu_width;
+
+    *imm = fields->imm;
+    if (!fields->skip_flags || fields->alu_form != FT_ALU_FORM_RM_IMM) {
+        return 0;
+    }
+    switch (fields->alu_op) {
+    case FT_ALU_SUB:
+        *imm = -*imm;
+        /* fall through */
+    case FT_ALU_ADD:
+        return ft_fits_simm12(*imm) ?
+               (width == 64 ? FT_LA_OPCODE_ADDI_D : FT_LA_OPCODE_ADDI_W) : 0;
+    case FT_ALU_AND:
+    case FT_ALU_OR:
+    case FT_ALU_XOR:
+        if (width < 64) {
+            *imm &= (UINT64_C(1) << width) - 1;
+        }
+        if ((uint64_t)*imm > 0xfff) {
+            return 0;
+        }
+        return fields->alu_op == FT_ALU_AND ? FT_LA_OPCODE_ANDI :
+               fields->alu_op == FT_ALU_OR ? FT_LA_OPCODE_ORI : FT_LA_OPCODE_XORI;
+    default:
+        return 0;
+    }
+}
+
 /* Commit flags only after a non-LOCK memory destination has been written.
  * A store fault must retain the input CF for signal return and retry.
  * Keep the address and both inputs live instead of recalculating an address
  * that can overwrite the flag operands in t0/t1. */
-static bool ft_emit_carry_memory(uint32_t **out,
-                                  const FastTemplateFields *fields,
-                                  target_ulong pc)
+static bool ft_emit_memory_alu(uint32_t **out,
+                               const FastTemplateFields *fields,
+                               target_ulong pc)
 {
     int addr, rhs, offset;
     int width = fields->alu_width;
@@ -696,14 +729,25 @@ static bool ft_emit_carry_memory(uint32_t **out,
     case 64: FT_LA_LD_D_EMIT(out, la_t3, addr, offset); break;
     default: return false;
     }
-    if (fields->alu_form == FT_ALU_FORM_RM_R) {
-        if (!ft_emit_alu_modrm_reg_value(out, fields, width, la_t1, &rhs)) {
+#ifdef CONFIG_SOFTMMU
+    int64_t imm;
+    uint32_t imm_op = ft_alu_mem_imm_opcode(fields, &imm);
+
+    if (imm_op) {
+        ft_emit_raw(out, ft_gpr3_imm12(imm_op, la_t2, la_t3, imm));
+        rhs = la_zero; /* No flag instruction consumes this operand. */
+    } else
+#endif
+    {
+        if (fields->alu_form == FT_ALU_FORM_RM_R) {
+            if (!ft_emit_alu_modrm_reg_value(out, fields, width, la_t1, &rhs)) {
+                return false;
+            }
+        } else if (!ft_emit_alu_imm(out, fields, width, &rhs)) {
             return false;
         }
-    } else if (!ft_emit_alu_imm(out, fields, width, &rhs)) {
-        return false;
+        ft_emit_raw(out, ft_gpr3(data_op, la_t2, la_t3, rhs));
     }
-    ft_emit_raw(out, ft_gpr3(data_op, la_t2, la_t3, rhs));
     switch (width) {
     case 8: FT_LA_ST_B_EMIT(out, la_t2, addr, offset); break;
     case 16: FT_LA_ST_H_EMIT(out, la_t2, addr, offset); break;
@@ -719,6 +763,12 @@ static bool ft_emit_carry_memory(uint32_t **out,
         FT_LA_ANDI_EMIT(out, la_t3, la_t3, 0x10);
         FT_LA_X86MTFLAG_EMIT(out, la_t3, AF_USEDEF_BIT);
     }
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (fields->pattern_inputs == FT_PATTERN_SAVE_RESULT) {
+        ft_emit_pattern_addr(out);
+        FT_LA_ST_D_EMIT(out, la_t2, la_a0, 0);
+    }
+#endif
     return true;
 }
 #endif
@@ -739,11 +789,23 @@ static bool ft_emit_alu_template(uint32_t **out,
     if (fields->prefix0 == dt_X86_PREFIX_LOCK) {
         return ft_emit_locked_alu(out, fields, pc);
     }
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    bool memory_destination = fields->modrm_mod != 3 && ft_alu_writes_dst(op) &&
+                              (fields->alu_form == FT_ALU_FORM_RM_R ||
+                               fields->alu_form == FT_ALU_FORM_RM_IMM);
+    bool needs_flags = !fields->skip_flags || ft_alu_uses_cf(op);
+    bool ordinary_immediate = fields->alu_form == FT_ALU_FORM_RM_IMM &&
+                              !(ft_rip_relative_mem(fields) &&
+                                ((pc + fields->size + fields->disp) & (width / 8 - 1)));
+    if (memory_destination && (needs_flags || ordinary_immediate) &&
+        (!fields->pattern_inputs || fields->pattern_inputs == FT_PATTERN_SAVE_RESULT)) {
+        return ft_emit_memory_alu(out, fields, pc);
+    }
+#elif defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
     if (ft_alu_uses_cf(op) && fields->modrm_mod != 3 &&
         (fields->alu_form == FT_ALU_FORM_RM_R ||
          fields->alu_form == FT_ALU_FORM_RM_IMM)) {
-        return ft_emit_carry_memory(out, fields, pc);
+        return ft_emit_memory_alu(out, fields, pc);
     }
 #endif
     switch (fields->alu_form) {

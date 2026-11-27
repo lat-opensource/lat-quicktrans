@@ -757,6 +757,7 @@ typedef enum FastPatternInputs {
     FT_PATTERN_TEST_REGS,
     FT_PATTERN_SAVE_FCC,
     FT_PATTERN_FCC,
+    FT_PATTERN_CMP_IMM,
 } FastPatternInputs;
 
 typedef enum FastInstptnDivKind {
@@ -784,6 +785,8 @@ typedef struct FastTemplateFields {
     uint64_t imm64;
     int8_t reg;
     uint8_t size;
+    /* Used only by FT_PATTERN_CMP_IMM consumers. */
+    int32_t pattern_cmp_imm;
     uint64_t address;
     uint16_t id;
     int8_t vex_v;

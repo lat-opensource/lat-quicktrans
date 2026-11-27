@@ -17,7 +17,43 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
 {
     uint32_t *code = (uint32_t *)tb->tc.ptr;
     target_ulong start_pc = tb->pc;
-    target_ulong pc = start_pc;
+    target_ulong pc;
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    int retry_count;
+    QuickTransFailureReason retry_reason;
+    uint16_t saved_icount = tb->icount;
+    uint16_t saved_size = tb->size;
+#if defined(CONFIG_LATX_TU) || defined(CONFIG_LATX_AOT)
+    target_ulong saved_guest_next = tb->s_data ? FT_TU_DATA(tb)->x86_next_pc : 0;
+    target_ulong saved_guest_target = tb->s_data ? FT_TU_DATA(tb)->x86_target_pc : 0;
+    int8_t saved_last_type = tb->s_data ? tb->s_data->last_ir1_type : 0;
+#endif
+    uint32_t saved_misc_flags = tb->misc_flags;
+    uint8_t saved_bool_flags = tb->bool_flags;
+    int saved_inst_ptr_offset = tb->inst_ptr_offset;
+    uint64_t saved_next_pc0 = tb->next_pc[0];
+    uint64_t saved_next_pc1 = tb->next_pc[1];
+    uint16_t saved_jmp_insn0 = tb->jmp_insn_offset[0];
+    uint16_t saved_jmp_insn1 = tb->jmp_insn_offset[1];
+    uint16_t saved_jmp_rst0 = tb->jmp_reset_offset[0];
+    uint16_t saved_jmp_rst1 = tb->jmp_reset_offset[1];
+    uintptr_t saved_jmp_target0 = tb->jmp_target_addr[0];
+    uintptr_t saved_jmp_target1 = tb->jmp_target_addr[1];
+    uint8_t saved_link_opt0 = tb->link_opt[0];
+    uint8_t saved_int_opt0 = tb->int_opt[0];
+    uint16_t saved_jmp_cp_data0 = tb->jmp_cp_data[0];
+    uint8_t saved_link_opt1 = tb->link_opt[1];
+    uint8_t saved_int_opt1 = tb->int_opt[1];
+    uint16_t saved_jmp_cp_data1 = tb->jmp_cp_data[1];
+    target_ulong saved_tr_pc_next = lsenv->tr_data->pc_next;
+#ifdef CONFIG_LATX_TU
+    uint8_t saved_sys_eob_is_indir =
+        tb->s_data ? tb->s_data->sys_eob_is_indir : 0;
+#endif
+
+retry_decode:
+#endif
+    pc = start_pc;
     FastTemplateFields fields_buf[TCG_MAX_INSNS];
     const FastTemplateRuntimeInfo *meta_buf[TCG_MAX_INSNS];
     int emitted = 0;
@@ -74,6 +110,14 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
                        !env_cpu(env)->singlestep_enabled &&
                        !option_aot && !in_pre_translate &&
                        !(tb->bool_flags & (IS_AOT_TB | IS_TU_TB | IS_TU_JMP));
+#elif defined(CONFIG_SOFTMMU)
+    analyze_gpr_high = !debug_live && !debug_skip && !debug_split &&
+                       (tb->flags & HF_CS64_MASK) &&
+                       !(tb->flags & HF_TF_MASK) && !(env->eflags & TF_MASK) &&
+                       !(env->dr[7] & 0xff) &&
+                       !(tb_cflags(tb) & CF_SINGLE_STEP) &&
+                       !env_cpu(env)->singlestep_enabled &&
+                       !(tb->bool_flags & (IS_AOT_TB | IS_TU_TB));
 #endif
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
@@ -106,6 +150,11 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
 #endif
 
     for (;;) {
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        const bool have_prefix = icount > 0;
+#else
+        const bool have_prefix = false;
+#endif
         uint8_t inst_cache[15];
         const uint8_t *insn_bytes = inst_cache;
         FastDecodedFT decoded;
@@ -152,17 +201,20 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
 #endif
         }
         if (!decode_ok) {
-            if (page_boundary && icount) {
-                ft_primary_update_last_info(tb, &fields_buf[icount - 1]);
-                break;
-            }
+            bool keep_prefix = page_boundary;
 #if !defined(QUICKTRANS_LATU) && defined(CONFIG_SOFTMMU)
             if (lsenv->tr_data->deadlock_avoidance) {
                 return false;
             }
+            keep_prefix = true;
 #endif
-            fprintf(stderr, "[FT] fd-primary decode-fail index=%d pc=0x%lx\n",
-                    icount, (unsigned long)pc);
+            if (keep_prefix && icount) {
+                break;
+            }
+            if (ft_primary_report_failure(debug_trace)) {
+                fprintf(stderr, "[FT] fd-primary decode-fail index=%d pc=0x%lx\n",
+                        icount, (unsigned long)pc);
+            }
             if (debug_trace) {
                 fprintf(stderr, "[FT] fd-primary bytes=");
                 for (int j = 0; j < max_insn_len; ++j) {
@@ -182,13 +234,18 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
         /* All classified helpers are primary-allowed; checked by
          * test-primary-helper-policy.py. Keep missing-template failure. */
         if (!tmpl) {
-            fprintf(stderr,
-                    "[FT] fd-primary miss-insn index=%d pc=0x%lx id=%d "
-                    "size=%u kind=%d helper=%d\n",
-                    icount, (unsigned long)pc,
-                    decoded.fields.id, decoded.fields.size,
-                    tmpl ? tmpl->kind : FT_UNSUPPORTED,
-                    tmpl ? ft_template_is_helper(tmpl->kind) : 0);
+            if (have_prefix) {
+                break;
+            }
+            if (ft_primary_report_failure(debug_trace)) {
+                fprintf(stderr,
+                        "[FT] fd-primary miss-insn index=%d pc=0x%lx id=%d "
+                        "size=%u kind=%d helper=%d\n",
+                        icount, (unsigned long)pc,
+                        decoded.fields.id, decoded.fields.size,
+                        tmpl ? tmpl->kind : FT_UNSUPPORTED,
+                        tmpl ? ft_template_is_helper(tmpl->kind) : 0);
+            }
             return ft_primary_fail(
                 failure, QUICKTRANS_FAILURE_STAGE_TEMPLATE,
                 tmpl ? QUICKTRANS_FAILURE_REASON_HELPER_UNSUPPORTED
@@ -210,14 +267,22 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
         if (debug_split && icount > 0 &&
             ft_debug_split_before_template(tmpl->kind,
                                            decoded.fields.address)) {
+            if (!have_prefix) {
+                goto decoded_block_ready;
+            }
             break;
         }
         if (!decoded.fields_valid) {
-            fprintf(stderr,
-                    "[FT] fd-primary field-fail index=%d pc=0x%lx id=%d "
-                    "size=%u kind=%d\n",
-                    icount, (unsigned long)decoded.fields.address,
-                    decoded.fields.id, decoded.fields.size, tmpl->kind);
+            if (have_prefix) {
+                break;
+            }
+            if (ft_primary_report_failure(debug_trace)) {
+                fprintf(stderr,
+                        "[FT] fd-primary field-fail index=%d pc=0x%lx id=%d "
+                        "size=%u kind=%d\n",
+                        icount, (unsigned long)decoded.fields.address,
+                        decoded.fields.id, decoded.fields.size, tmpl->kind);
+            }
             return ft_primary_fail(
                 failure, QUICKTRANS_FAILURE_STAGE_TEMPLATE,
                 QUICKTRANS_FAILURE_REASON_FIELDS_INVALID, pc, insn_bytes,
@@ -225,7 +290,10 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
                 decoded.fields.id, tmpl->kind, icount);
         }
         fields = &decoded.fields;
-        if (!ft_system_primary_insn_supported(fields)) {
+        if (!ft_system_primary_insn_supported(tb, fields)) {
+            if (have_prefix) {
+                break;
+            }
             return ft_primary_fail(
                 failure, QUICKTRANS_FAILURE_STAGE_CONSTRAINT,
                 QUICKTRANS_FAILURE_REASON_MODE_UNSUPPORTED, pc, insn_bytes,
@@ -233,7 +301,7 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
                 tmpl->kind, icount);
         }
         fields->atomic_no_barrier = atomic_no_barrier;
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
         /* POPF can enable TF inside this TB, after the entry check above. */
         if (fields->id == dt_X86_INS_POPF ||
             fields->id == dt_X86_INS_POPFD ||
@@ -243,14 +311,19 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
 #endif
 #ifdef CONFIG_LATX_DEBUG
         if (!fast_template_emit_constraints_ok(fields)) {
-            fprintf(stderr,
-                    "[FT] fd-primary constraint-fail index=%d "
-                    "pc=0x%lx id=%d size=%u kind=%d modrm=%02x "
-                    "rex=%02x disp=%ld imm=%ld\n",
-                    icount, (unsigned long)fields->address, fields->id,
-                    fields->size, tmpl->kind, fields->modrm,
-                    fields->rex < 0 ? 0 : fields->rex,
-                    (long)fields->disp, (long)fields->imm);
+            if (have_prefix) {
+                break;
+            }
+            if (ft_primary_report_failure(debug_trace)) {
+                fprintf(stderr,
+                        "[FT] fd-primary constraint-fail index=%d "
+                        "pc=0x%lx id=%d size=%u kind=%d modrm=%02x "
+                        "rex=%02x disp=%ld imm=%ld\n",
+                        icount, (unsigned long)fields->address, fields->id,
+                        fields->size, tmpl->kind, fields->modrm,
+                        fields->rex < 0 ? 0 : fields->rex,
+                        (long)fields->disp, (long)fields->imm);
+            }
             return ft_primary_fail(
                 failure, QUICKTRANS_FAILURE_STAGE_CONSTRAINT,
                 QUICKTRANS_FAILURE_REASON_CONSTRAINT_REJECTED, pc,
@@ -299,11 +372,12 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
                      (start_pc & TARGET_PAGE_MASK);
 #endif
         if (meta->terminal_exit || is_ending || icount == max_insns) {
-            ft_primary_update_last_info(tb, fields);
             break;
         }
     }
 
+    ft_primary_update_last_info(tb, &fields_buf[icount - 1]);
+decoded_block_ready:
     if (stage_stats) {
         int64_t now = ft_bench_now_ns();
 
@@ -345,6 +419,9 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
         int64_t kind_emit_start;
         int insn_emitted;
         bool rsp_elided = false;
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && defined(HAMT_HAS_DMW_DA)
+        ft_requires_da_helper = false;
+#endif
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
     defined(LATX_QUICKTRANS_RSP_SEARCH_ABI) && FT_WITH_RSP_MERGE
         bool rsp_direct = false;
@@ -378,10 +455,16 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
 
             top_emitted = ft_emit_x87_top_load(&out);
             if (!top_emitted) {
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+                retry_count = i;
+                retry_reason = QUICKTRANS_FAILURE_REASON_X87_TOP_LOAD;
+                goto restore_block;
+#else
                 return ft_primary_fail_decoded(
                     env, failure, QUICKTRANS_FAILURE_STAGE_EMIT,
                     QUICKTRANS_FAILURE_REASON_X87_TOP_LOAD, fields->address,
                     fields, i);
+#endif
             }
             emitted += top_emitted;
             x87_top_active = true;
@@ -495,17 +578,32 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
             }
         }
 #endif
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && defined(HAMT_HAS_DMW_DA)
+        if (ft_requires_da_helper) {
+            retry_count = i;
+            retry_reason = QUICKTRANS_FAILURE_REASON_HELPER_UNSUPPORTED;
+            goto restore_block;
+        }
+#endif
         if (!insn_emitted && !rsp_elided && !ft_emit_zero_code_allowed(fields)) {
-            fprintf(stderr,
-                    "[FT] fd-primary emit-fail index=%d pc=0x%lx id=%d "
-                    "size=%u kind=%d\n",
-                    i, (unsigned long)fields->address, fields->id,
-                    fields->size,
-                    fields->kind);
+            if (ft_primary_report_failure(debug_trace)) {
+                fprintf(stderr,
+                        "[FT] fd-primary emit-fail index=%d pc=0x%lx id=%d "
+                        "size=%u kind=%d\n",
+                        i, (unsigned long)fields->address, fields->id,
+                        fields->size,
+                        fields->kind);
+            }
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+            retry_count = i;
+            retry_reason = QUICKTRANS_FAILURE_REASON_INSN_EMIT;
+            goto restore_block;
+#else
             return ft_primary_fail_decoded(
                 env, failure, QUICKTRANS_FAILURE_STAGE_EMIT,
                 QUICKTRANS_FAILURE_REASON_INSN_EMIT, fields->address,
                 fields, i);
+#endif
         }
         emitted += insn_emitted;
         if (fields->kind == FT_EMMS) {
@@ -699,5 +797,50 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
     }
     ft_primary_tb_trace(tb, fields_buf, icount, emitted);
     return true;
-}
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+restore_block:
+    /* An emitter may update exit metadata before rejecting an instruction. */
+    tb->icount = saved_icount;
+    tb->size = saved_size;
+#if defined(CONFIG_LATX_TU) || defined(CONFIG_LATX_AOT)
+    if (tb->s_data) {
+        FT_TU_DATA(tb)->x86_next_pc = saved_guest_next;
+        FT_TU_DATA(tb)->x86_target_pc = saved_guest_target;
+        tb->s_data->last_ir1_type = saved_last_type;
+    }
+#endif
+    tb->misc_flags = saved_misc_flags;
+    tb->bool_flags = saved_bool_flags;
+    tb->inst_ptr_offset = saved_inst_ptr_offset;
+    tb->next_pc[0] = saved_next_pc0;
+    tb->next_pc[1] = saved_next_pc1;
+    tb->jmp_insn_offset[0] = saved_jmp_insn0;
+    tb->jmp_insn_offset[1] = saved_jmp_insn1;
+    tb->jmp_reset_offset[0] = saved_jmp_rst0;
+    tb->jmp_reset_offset[1] = saved_jmp_rst1;
+    tb->jmp_target_addr[0] = saved_jmp_target0;
+    tb->jmp_target_addr[1] = saved_jmp_target1;
+    tb->link_opt[0] = saved_link_opt0;
+    tb->int_opt[0] = saved_int_opt0;
+    tb->jmp_cp_data[0] = saved_jmp_cp_data0;
+    tb->link_opt[1] = saved_link_opt1;
+    tb->int_opt[1] = saved_int_opt1;
+    tb->jmp_cp_data[1] = saved_jmp_cp_data1;
+    lsenv->tr_data->pc_next = saved_tr_pc_next;
+#ifdef CONFIG_LATX_TU
+    if (tb->s_data) {
+        tb->s_data->sys_eob_is_indir = saved_sys_eob_is_indir;
+    }
+#endif
+    if (!retry_count) {
+        return ft_primary_fail_decoded(env, failure, QUICKTRANS_FAILURE_STAGE_EMIT,
+                                       retry_reason, fields_buf[0].address,
+                                       &fields_buf[0], 0);
+    }
+    ft_code_space_clear();
+    /* Decode afresh so lookahead and flag liveness use only the prefix. */
+    max_insns = retry_count;
+    goto retry_decode;
+#endif
+}

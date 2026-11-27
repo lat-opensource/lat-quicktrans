@@ -178,11 +178,12 @@ static bool ft_emit_collect_rflags(uint32_t **out)
     return true;
 }
 
-static bool ft_emit_apply_popfq(uint32_t **out, TranslationBlock *tb)
+static bool ft_emit_apply_popfq(uint32_t **out, TranslationBlock *tb, int width)
 {
     FT_LA_X86MTFLAG_EMIT(out, la_t0, 0x3f);
 #ifdef QUICKTRANS_LATU
     (void)tb;
+    (void)width;
     if (!ft_emit_li32(out, la_t1, 0xfffff500u)) {
         return false;
     }
@@ -197,6 +198,10 @@ static bool ft_emit_apply_popfq(uint32_t **out, TranslationBlock *tb)
         update_mask |= IF_MASK | IOPL_MASK;
     } else if (cpl <= iopl) {
         update_mask |= IF_MASK;
+    }
+
+    if (width == 16) {
+        update_mask &= 0xffffu;
     }
 
     FT_LA_SRLI_D_EMIT(out, la_t1, la_t0, 9);

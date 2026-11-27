@@ -65,21 +65,23 @@ static void ft_emit_soft_memory_call(uint32_t **out, const FastTemplateFields *f
     int addr;
     uint32_t *start = *out;
     if (!ft_emit_rip_or_mem_addr(out, f, pc, &addr)) { *out = start; return; }
-    /* a2 survives the shared prologue; a1 receives the guest virtual address. */
-    bool expected_static = scs_enabled();
-    int preserved = expected_static ? la_a2 : la_a3;
     if (!width) {
-        FT_LA_ADDI_D_EMIT(out, preserved, addr, ft_mem_access_offset(f, addr));
+        FT_LA_ADDI_D_EMIT(out, la_t0, addr, ft_mem_access_offset(f, addr));
+        ft_emit_store_env(out, la_t0, offsetof(CPUX86State, tmparea[0]),
+                          FT_LA_OPCODE_ST_D);
     }
 #ifdef CONFIG_LATX_OPT_NOFP
     FT_LA_LD_W_EMIT(out, la_t4, la_s0, lsenv_offset_of_nofp(lsenv));
     ft_soft_env_guard(out, s, FT_BRANCH_BNE, la_t4, la_zero);
 #endif
     if (width) {
-        FT_LA_ADDI_D_EMIT(out, preserved, addr, ft_mem_access_offset(f, addr));
+        FT_LA_ADDI_D_EMIT(out, la_t0, addr, ft_mem_access_offset(f, addr));
+        ft_emit_store_env(out, la_t0, offsetof(CPUX86State, tmparea[0]),
+                          FT_LA_OPCODE_ST_D);
     }
     bool static_context = ft_emit_nofp_helper_prologue(out);
-    FT_LA_OR_EMIT(out, la_a1, preserved, la_zero);
+    ft_emit_load_env(out, la_a1, offsetof(CPUX86State, tmparea[0]),
+                     FT_LA_OPCODE_LD_D);
     ft_emit_cpu_env_ptr(out, la_a0);
     if (width) FT_LA_ORI_EMIT(out, la_a2, la_zero, width);
     ft_emit_default_helper_call(out, helper, 1u << 0, static_context);
@@ -95,7 +97,8 @@ static void ft_emit_soft_memory_call(uint32_t **out, const FastTemplateFields *f
                 ft_resolve_branch_fixup(&s->guard[i]);
             }
             static_context = ft_emit_default_helper_prologue(out, false);
-            FT_LA_OR_EMIT(out, la_a1, preserved, la_zero);
+            ft_emit_load_env(out, la_a1, offsetof(CPUX86State, tmparea[0]),
+                             FT_LA_OPCODE_LD_D);
             ft_emit_cpu_env_ptr(out, la_a0);
             ft_emit_default_helper_call(out, helper, 1u << 0, static_context);
             ft_emit_default_helper_epilogue(out, static_context, false);
@@ -419,6 +422,10 @@ static bool ft_emit_soft_environment(uint32_t **out, const FastTemplateFields *f
         ft_soft_env_guard(out, s, FT_BRANCH_BNE, la_t0, la_zero);
     }
     if (fx && restore) {
+        /* Let the helper raise #GP before restoring any x87 state. */
+        FT_LA_LD_WU_EMIT(out, la_t0, la_t4, 24);
+        FT_LA_BSTRPICK_D_EMIT(out, la_t0, la_t0, 31, 16);
+        ft_soft_env_guard(out, s, FT_BRANCH_BNE, la_t0, la_zero);
         ft_soft_env_fxrestore_fpu(out);
     } else {
         ft_soft_env_header(out, restore, fx, data32, format == 1);

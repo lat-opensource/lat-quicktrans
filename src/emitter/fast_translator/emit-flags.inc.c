@@ -79,12 +79,15 @@ static int ft_emit_flags_template(const FastTemplateFields *fields, TranslationB
         break;
     case FT_PUSHFQ:
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
-        ft_emit_helper_prologue(&out);
-        ft_emit_cpu_env_ptr(&out, la_a0);
-        FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, fields->alu_width);
-        ft_emit_host_call(&out, (void *)ft_helper_pushf, 1u << 0);
-        ft_emit_helper_epilogue(&out);
-#else
+        if (!tb || !(tb->flags & HF_CS64_MASK) || !(tb->flags & HF_HAMT_EN_MASK)) {
+            ft_emit_helper_prologue(&out);
+            ft_emit_cpu_env_ptr(&out, la_a0);
+            FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, fields->alu_width);
+            ft_emit_host_call(&out, (void *)ft_helper_pushf, 1u << 0);
+            ft_emit_helper_epilogue(&out);
+            break;
+        }
+#endif
         if (!ft_emit_collect_rflags(&out)) {
             return 0;
         }
@@ -98,29 +101,30 @@ static int ft_emit_flags_template(const FastTemplateFields *fields, TranslationB
             FT_LA_ST_D_EMIT(&out, la_t0, ft_gpr(rsp_index), -8);
             FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index), ft_gpr(rsp_index), -8);
         }
-#endif
         break;
     case FT_POPFQ:
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
-    {
-        uint32_t update_mask = TF_MASK | AC_MASK | ID_MASK | NT_MASK;
-        int cpl = tb->flags & HF_CPL_MASK;
-        int iopl = (tb->flags & HF_IOPL_MASK) >> HF_IOPL_SHIFT;
+        if (!(tb->flags & HF_CS64_MASK) || !(tb->flags & HF_HAMT_EN_MASK)) {
+            uint32_t update_mask = TF_MASK | AC_MASK | ID_MASK | NT_MASK;
+            int cpl = tb->flags & HF_CPL_MASK;
+            int iopl = (tb->flags & HF_IOPL_MASK) >> HF_IOPL_SHIFT;
 
-        if (cpl == 0) {
-            update_mask |= IF_MASK | IOPL_MASK;
-        } else if (cpl <= iopl) {
-            update_mask |= IF_MASK;
+            if (cpl == 0) {
+                update_mask |= IF_MASK | IOPL_MASK;
+            } else if (cpl <= iopl) {
+                update_mask |= IF_MASK;
+            }
+            ft_emit_helper_prologue(&out);
+            ft_emit_cpu_env_ptr(&out, la_a0);
+            FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, fields->alu_width);
+            ft_emit_li32(&out, la_a2, update_mask);
+            ft_emit_host_call(&out, (void *)ft_helper_popf, 1u << 0);
+            ft_emit_helper_epilogue(&out);
+            ft_emit_li64(&out, la_a4, pc + fields->size);
+            ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+            return out - code;
         }
-        ft_emit_helper_prologue(&out);
-        ft_emit_cpu_env_ptr(&out, la_a0);
-        FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, fields->alu_width);
-        ft_emit_li32(&out, la_a2, update_mask);
-        ft_emit_host_call(&out, (void *)ft_helper_popf, 1u << 0);
-        ft_emit_helper_epilogue(&out);
-        break;
-    }
-#else
+#endif
         if (fields->alu_width == 16) {
             FT_LA_LD_HU_EMIT(&out, la_t0, ft_gpr(rsp_index), 0);
         } else if (fields->alu_width == 32) {
@@ -153,13 +157,21 @@ static int ft_emit_flags_template(const FastTemplateFields *fields, TranslationB
             ft_resolve_branch_fixup(&no_tf_fixup);
         }
 #endif
-        if (!fields->skip_flags && !ft_emit_apply_popfq(&out, tb)) {
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (!ft_emit_apply_popfq(&out, tb, fields->alu_width)) {
+#else
+        if (!fields->skip_flags && !ft_emit_apply_popfq(&out, tb, fields->alu_width)) {
+#endif
             return 0;
         }
         FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index), ft_gpr(rsp_index),
                           fields->alu_width == 16 ? 2 : fields->alu_width == 32 ? 4 : 8);
-        break;
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        ft_emit_li64(&out, la_a4, pc + fields->size);
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+        return out - code;
 #endif
+        break;
     default:
         return 0;
     }

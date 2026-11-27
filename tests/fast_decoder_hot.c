@@ -2912,6 +2912,8 @@ static void test_clac(void)
     decoded = decode(clac, sizeof(clac), 0x30000, &matched);
     CHECK(matched, "CLAC must decode");
     CHECK(decoded.fields.kind == FT_CLAC, "wrong CLAC template");
+    CHECK(decoded.tmpl && decoded.tmpl->kind == FT_CLAC,
+          "wrong CLAC runtime template");
     CHECK(decoded.fields.id == dt_X86_INS_CLAC,
           "wrong CLAC instruction id");
     CHECK(decoded.fields.size == sizeof(clac), "wrong CLAC size");
@@ -2926,6 +2928,8 @@ static void test_stac(void)
     decoded = decode(stac, sizeof(stac), 0x30000, &matched);
     CHECK(matched, "STAC must decode");
     CHECK(decoded.fields.kind == FT_STAC, "wrong STAC template");
+    CHECK(decoded.tmpl && decoded.tmpl->kind == FT_STAC,
+          "wrong STAC runtime template");
     CHECK(decoded.fields.id == dt_X86_INS_STAC,
           "wrong STAC instruction id");
     CHECK(decoded.fields.size == sizeof(stac), "wrong STAC size");

@@ -17,6 +17,16 @@ static void ft_emit_pattern_addr(uint32_t **out)
     }
 }
 
+/* Interpret the encoded immediate at the guest operand width before
+ * testing whether it fits a LoongArch signed 12-bit immediate. */
+static int64_t ft_lats_cmp_imm_value(int32_t imm, int width, bool sign)
+{
+    if (width == 8) return sign ? (int8_t)imm : (uint8_t)imm;
+    if (width == 16) return sign ? (int16_t)imm : (uint16_t)imm;
+    if (width == 32 && !sign) return (uint32_t)imm;
+    return imm;
+}
+
 /* Result/BT patterns may have written memory or a high byte. Read the
  * live zero/sign/carry condition without issuing a second guest load. */
 static bool ft_emit_lats_pattern_condition(uint32_t **out,
@@ -29,6 +39,28 @@ static bool ft_emit_lats_pattern_condition(uint32_t **out,
     int lhs = la_a1, rhs = la_a2;
     int width = f->direct_cmp_width;
 
+    if (f->pattern_inputs == FT_PATTERN_CMP_IMM) {
+        bool sign = positive == FT_CC_L || positive == FT_CC_LE;
+        int64_t value = ft_lats_cmp_imm_value(f->pattern_cmp_imm, width, sign);
+        lhs = ft_gpr(f->direct_cmp_lhs_gpr);
+        if (width < 64) {
+            if (sign && width == 8) FT_LA_EXT_W_B_EMIT(out, la_a1, lhs);
+            else if (sign && width == 16) FT_LA_EXT_W_H_EMIT(out, la_a1, lhs);
+            else if (sign) FT_LA_SLLI_W_EMIT(out, la_a1, lhs, 0);
+            else FT_LA_BSTRPICK_D_EMIT(out, la_a1, lhs, width - 1, 0);
+            lhs = la_a1;
+        }
+        if ((positive == FT_CC_B || positive == FT_CC_L) &&
+            ft_fits_simm12(value)) {
+            if (sign) FT_LA_SLTI_EMIT(out, dst, lhs, (int)value);
+            else FT_LA_SLTUI_EMIT(out, dst, lhs, (int)value);
+            if (invert) FT_LA_XORI_EMIT(out, dst, dst, 1);
+            return true;
+        }
+        if (value) ft_emit_li64(out, rhs, value);
+        else rhs = la_zero;
+        cmp = true;
+    }
     if (f->pattern_inputs == FT_PATTERN_FLAGS) {
         int mask;
         switch (positive) {
@@ -50,7 +82,8 @@ static bool ft_emit_lats_pattern_condition(uint32_t **out,
             FT_LA_LD_D_EMIT(out, lhs, la_a0, 0);
             rhs = la_zero;
         } else if (f->pattern_inputs != FT_PATTERN_CMP_REGS &&
-                   f->pattern_inputs != FT_PATTERN_TEST_REGS) {
+                   f->pattern_inputs != FT_PATTERN_TEST_REGS &&
+                   f->pattern_inputs != FT_PATTERN_CMP_IMM) {
             ft_emit_pattern_addr(out);
             FT_LA_LD_D_EMIT(out, lhs, la_a0, 0);
             FT_LA_LD_D_EMIT(out, rhs, la_a0, 8);
@@ -64,7 +97,7 @@ static bool ft_emit_lats_pattern_condition(uint32_t **out,
             rhs = la_zero;
         }
         bool sign = positive == FT_CC_S || positive == FT_CC_L || positive == FT_CC_LE;
-        if (width < 64) {
+        if (width < 64 && f->pattern_inputs != FT_PATTERN_CMP_IMM) {
             if (sign) {
                 FT_LA_SLLI_D_EMIT(out, lhs, lhs, 64 - width);
                 FT_LA_SRAI_D_EMIT(out, lhs, lhs, 64 - width);

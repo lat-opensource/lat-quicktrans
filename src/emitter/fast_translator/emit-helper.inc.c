@@ -6,6 +6,35 @@
 
 static void ft_emit_cpuid_helper_epilogue(uint32_t **out);
 
+/* The bytewise accesses use separate temporaries for limit and base. */
+static bool ft_emit_descriptor_addr(uint32_t **out, const FastTemplateFields *fields,
+                                    target_ulong pc, int *addr, int *offset)
+{
+    if (fields->modrm_mod == 3) {
+        return false;
+    }
+
+    if (!ft_emit_rip_or_mem_addr(out, fields, pc, addr)) {
+        return false;
+    }
+    *offset = ft_mem_access_offset(fields, *addr);
+#ifndef QUICKTRANS_LATU
+    int disp = *offset;
+    if (ft_fits_simm12(disp)) {
+        FT_LA_ADDI_D_EMIT(out, la_t4, *addr, disp);
+    } else {
+        int tmp = ft_scratch_avoid3(*addr, la_t4, -1);
+        if (!ft_emit_li32(out, tmp, (uint32_t)disp)) {
+            return false;
+        }
+        FT_LA_ADD_D_EMIT(out, la_t4, *addr, tmp);
+    }
+    *addr = la_t4;
+    *offset = 0;
+#endif
+    return true;
+}
+
 #ifdef QUICKTRANS_LATU
 /* Same segment cache and CS mode policy as legacy store_ireg_to_ir1_seg.
  * t2 holds the zero-extended selector; preserve r21 (return target).
@@ -110,14 +139,10 @@ static int ft_emit_fsave_restore_helper(uint32_t **out,
 static int ft_emit_fenv_helper(uint32_t **out,
                                const FastTemplateFields *fields,
                                target_ulong pc, bool restore);
-#ifdef QUICKTRANS_LATU
-static void ft_emit_default_helper_call(uint32_t **out, void *func,
-                                        unsigned pointer_args,
-                                        bool static_context);
-#endif
-static void ft_emit_default_helper_epilogue(uint32_t **out,
-                                            bool static_context,
-                                            bool helper_uses_fprs);
+static void ft_emit_default_helper_call_via(uint32_t **out, void *func,
+                                            unsigned pointer_args,
+                                            int target_reg,
+                                            bool static_context);
 
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
 static int ft_io_width_bytes(const FastTemplateFields *fields)
@@ -172,8 +197,8 @@ static void ft_emit_io_check(uint32_t **out,
     if (!ft_io_needs_permission_check(tb)) {
         return;
     }
-    ft_emit_cpu_env_ptr(out, la_a0);
     ft_emit_io_port_arg(out, fields);
+    ft_emit_cpu_env_ptr(out, la_a0);
     FT_LA_ADDI_D_EMIT(out, la_a2, la_zero, bytes);
     ft_emit_default_helper_call(out, (void *)helper_check_io,
                                 1u << 0, static_context);
@@ -187,8 +212,8 @@ static void ft_emit_io_breakpoint(uint32_t **out,
     if (!(tb->flags & HF_IOBPT_MASK)) {
         return;
     }
-    ft_emit_cpu_env_ptr(out, la_a0);
     ft_emit_io_port_arg(out, fields);
+    ft_emit_cpu_env_ptr(out, la_a0);
     FT_LA_ADDI_D_EMIT(out, la_a2, la_zero, bytes);
     ft_emit_li64(out, la_a3, pc + fields->size);
     ft_emit_default_helper_call(out, (void *)helper_bpt_io,
@@ -286,7 +311,10 @@ static bool ft_emit_fast_system_syscall(uint32_t **out, TranslationBlock *tb,
     FastBranchLabel lookup = { 0 };
     FastBranchFixup sce_miss;
     FastBranchFixup mode_miss;
+    FastBranchFixup tf_miss;
     FastBranchFixup cache_miss;
+    FastBranchFixup invalid_miss;
+    FastBranchFixup flags_miss;
     FastBranchFixup pc_miss;
 
     if (!option_opt_syscall || !tb) {
@@ -305,6 +333,16 @@ static bool ft_emit_fast_system_syscall(uint32_t **out, TranslationBlock *tb,
     FT_LA_AND_EMIT(out, la_t2, la_t0, la_t1);
     ft_emit_branch_placeholder(out, &mode_miss, FT_BRANCH_BNE, la_t2,
                                la_t1, &helper);
+
+    /* A surviving trap flag requires the architectural helper. */
+    ft_emit_load_env(out, la_t0, lsenv_offset_of_eflags(lsenv),
+                     FT_LA_OPCODE_LD_WU);
+    ft_emit_load_env(out, la_t1, lsenv_offset_of_fmask(lsenv),
+                     FT_LA_OPCODE_LD_D);
+    FT_LA_ANDN_EMIT(out, la_t0, la_t0, la_t1);
+    FT_LA_ANDI_EMIT(out, la_t0, la_t0, TF_MASK);
+    ft_emit_branch_placeholder(out, &tf_miss, FT_BRANCH_BNE, la_t0,
+                               la_zero, &helper);
 
     ft_emit_li64(out, ft_gpr(rcx_index), pc + size);
     if (!ft_emit_collect_rflags(out)) {
@@ -365,6 +403,12 @@ static bool ft_emit_fast_system_syscall(uint32_t **out, TranslationBlock *tb,
     ft_emit_store_env(out, la_t0, lsenv_offset_of_hflags2(lsenv),
                       FT_LA_OPCODE_ST_W);
 
+#ifdef HAMT_BREAK_CODE_TOPLV0
+    if (hamt_enabled() && hamt_enable_plv()) {
+        FT_LA_BREAK_EMIT(out, HAMT_BREAK_CODE_TOPLV0);
+    }
+#endif
+
     ft_emit_load_env(out, la_t1, lsenv_offset_of_lstar(lsenv),
                      FT_LA_OPCODE_LD_D);
     ft_emit_store_env(out, la_t1, lsenv_offset_of_eip(lsenv),
@@ -373,35 +417,57 @@ static bool ft_emit_fast_system_syscall(uint32_t **out, TranslationBlock *tb,
     /* The kernel TB may use f0-f7, so preserve live MMX state first. */
     ft_emit_save_fprs_for_exception(out);
 
-    add_misc_flags(tb, MF_END_SYSCALL);
-    ft_emit_load_env(out, la_t0, lsenv_offset_of_syscall_tb(lsenv),
-                     FT_LA_OPCODE_LD_D);
-    ft_emit_branch_placeholder(out, &cache_miss, FT_BRANCH_BEQ, la_t0,
-                               la_zero, &lookup);
-    ft_emit_system_dmw_ptr(out, la_t0);
+    /* Only mode 2 stores a TranslationBlock with a verifiable identity. */
     if (option_opt_syscall == 2) {
-        FT_LA_LD_D_EMIT(out, la_t2, la_t0,
-                        offsetof(TranslationBlock, pc));
+        add_misc_flags(tb, MF_END_SYSCALL);
+        ft_emit_load_env(out, la_t0, lsenv_offset_of_syscall_tb(lsenv),
+                         FT_LA_OPCODE_LD_D);
+        ft_emit_branch_placeholder(out, &cache_miss, FT_BRANCH_BEQ, la_t0,
+                                   la_zero, &lookup);
+        ft_emit_system_dmw_ptr(out, la_t0);
+        ft_emit_load_env(out, la_t1, lsenv_offset_of_eip(lsenv),
+                         FT_LA_OPCODE_LD_D);
+        FT_LA_LD_D_EMIT(out, la_t2, la_t0, offsetof(TranslationBlock, pc));
         ft_emit_branch_placeholder(out, &pc_miss, FT_BRANCH_BNE, la_t1,
                                    la_t2, &lookup);
-        FT_LA_LD_D_EMIT(out, la_t0, la_t0,
-                        offsetof(TranslationBlock, tc.ptr));
-        ft_emit_system_dmw_ptr(out, la_t0);
-    }
-    FT_LA_JIRL_EMIT(out, la_zero, la_t0, 0);
+        FT_LA_LD_WU_EMIT(out, la_t2, la_t0, offsetof(TranslationBlock, cflags));
+        ft_emit_li32(out, la_t3, CF_INVALID);
+        FT_LA_AND_EMIT(out, la_t2, la_t2, la_t3);
+        ft_emit_branch_placeholder(out, &invalid_miss, FT_BRANCH_BNE, la_t2,
+                                   la_zero, &lookup);
 
-    ft_bind_branch_label(&lookup, *out);
-    ft_resolve_branch_fixup(&cache_miss);
-    if (option_opt_syscall == 2) {
+        ft_emit_load_env(out, la_t2, lsenv_offset_of_eflags(lsenv),
+                         FT_LA_OPCODE_LD_WU);
+        ft_emit_li32(out, la_t3,
+                     IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK);
+        FT_LA_AND_EMIT(out, la_t2, la_t2, la_t3);
+        ft_emit_load_env(out, la_t3, lsenv_offset_of_hflags(lsenv),
+                         FT_LA_OPCODE_LD_WU);
+        FT_LA_OR_EMIT(out, la_t2, la_t2, la_t3);
+        FT_LA_LD_WU_EMIT(out, la_t3, la_t0, offsetof(TranslationBlock, flags));
+        ft_emit_branch_placeholder(out, &flags_miss, FT_BRANCH_BNE, la_t2,
+                                   la_t3, &lookup);
+
+        FT_LA_LD_D_EMIT(out, la_t0, la_t0, offsetof(TranslationBlock, tc.ptr));
+        ft_emit_system_dmw_ptr(out, la_t0);
+        FT_LA_JIRL_EMIT(out, la_zero, la_t0, 0);
+        ft_bind_branch_label(&lookup, *out);
+        ft_resolve_branch_fixup(&cache_miss);
         ft_resolve_branch_fixup(&pc_miss);
+        ft_resolve_branch_fixup(&invalid_miss);
+        ft_resolve_branch_fixup(&flags_miss);
+        /* The dispatcher uses the source TB to publish the checked target. */
+        ft_emit_lats_tb_addr(out, tb);
+        ft_emit_jump_epilogue(out, ft_context_switch_retn_target(0), la_a4);
+    } else {
+        ft_emit_jump_epilogue(out, ft_context_switch_ret0_target(), la_a4);
     }
-    ft_emit_direct_link_exit(tb, out, 0,
-                             ((CPUX86State *)lsenv->cpu_state)->lstar,
-                             la_t0);
+    ft_prepare_tu_env_dispatch_exit(tb, 0);
 
     ft_bind_branch_label(&helper, *out);
     ft_resolve_branch_fixup(&sce_miss);
     ft_resolve_branch_fixup(&mode_miss);
+    ft_resolve_branch_fixup(&tf_miss);
     ft_emit_raise_syscall(out, tb, pc, size);
     return true;
 }
@@ -538,6 +604,17 @@ static void ft_emit_lats_mxcsr_hflags(uint32_t **out, int mxcsr)
     ft_emit_lats_mxcsr_store(out, la_t2, offsetof(CPUX86State, hflags));
 }
 
+/* A return cached before the FP mode change can target the old translation. */
+static void ft_emit_lats_ras_tp_clear(uint32_t **out)
+{
+    if (option_rastoptp) {
+        FT_LA_ADDI_D_EMIT(out, la_tp, la_zero, 0);
+        ft_emit_store_env(out, la_zero, offsetof(CPUX86State, ras_tp.top),
+                          FT_LA_OPCODE_ST_W);
+        ft_emit_store_env(out, la_zero, offsetof(CPUX86State, ras_tp.reset_pending),
+                          FT_LA_OPCODE_ST_W);
+    }
+}
 /* Match update_mxcsr_status without a host call. Always rewrite the exception
  * flags: identical MXCSR loads may follow an SSE helper that raised flags. */
 static void ft_emit_lats_mxcsr_status(uint32_t **out, int mxcsr)
@@ -580,6 +657,7 @@ static void ft_emit_lats_mxcsr_status(uint32_t **out, int mxcsr)
 
     ft_emit_lats_mxcsr_hflags(out, mxcsr);
 }
+
 #endif
 
 static void ft_emit_mxcsr_flags_from_fcsr(uint32_t **out, int mxcsr)
@@ -673,18 +751,18 @@ static bool ft_emit_lats_selector_helper_prologue(
     uint32_t **out, const FastTemplateFields *fields, target_ulong pc,
     bool *static_context)
 {
-    bool use_static_context = scs_enabled();
-    int selector = use_static_context ? la_a2 : la_a3;
     int src;
 
     /* Read guest memory before the static prologue leaves the guest ASID. */
     if (!ft_emit_load_rm16(out, fields, pc, &src)) {
         return false;
     }
-    FT_LA_BSTRPICK_D_EMIT(out, selector, src, 15, 0);
+    FT_LA_BSTRPICK_D_EMIT(out, la_t0, src, 15, 0);
+    ft_emit_store_env(out, la_t0, offsetof(CPUX86State, tmparea[0]),
+                      FT_LA_OPCODE_ST_D);
     *static_context = ft_emit_nofp_helper_prologue(out);
-    lsassert(*static_context == use_static_context);
-    FT_LA_OR_EMIT(out, la_a1, selector, la_zero);
+    ft_emit_load_env(out, la_a1, offsetof(CPUX86State, tmparea[0]),
+                     FT_LA_OPCODE_LD_D);
     return true;
 }
 
@@ -692,18 +770,18 @@ static bool ft_emit_lats_selector_default_helper_prologue(
     uint32_t **out, const FastTemplateFields *fields, target_ulong pc,
     bool *static_context)
 {
-    bool use_static_context = scs_enabled();
-    int selector = use_static_context ? la_a2 : la_a3;
     int src;
 
     /* Read guest memory before the static prologue leaves the guest ASID. */
     if (!ft_emit_load_rm16(out, fields, pc, &src)) {
         return false;
     }
-    FT_LA_BSTRPICK_D_EMIT(out, selector, src, 15, 0);
+    FT_LA_BSTRPICK_D_EMIT(out, la_t0, src, 15, 0);
+    ft_emit_store_env(out, la_t0, offsetof(CPUX86State, tmparea[0]),
+                      FT_LA_OPCODE_ST_D);
     *static_context = ft_emit_default_helper_prologue(out, false);
-    lsassert(*static_context == use_static_context);
-    FT_LA_OR_EMIT(out, la_a1, selector, la_zero);
+    ft_emit_load_env(out, la_a1, offsetof(CPUX86State, tmparea[0]),
+                     FT_LA_OPCODE_LD_D);
     return true;
 }
 #endif
@@ -733,8 +811,8 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         ft_emit_io_check(&out, fields, tb, bytes, static_context);
         ft_emit_io_can_do(&out, tb, true);
 
-        ft_emit_cpu_env_ptr(&out, la_a0);
         ft_emit_io_port_arg(&out, fields);
+        ft_emit_cpu_env_ptr(&out, la_a0);
         if (!is_in) {
             ft_emit_load_env(&out, la_a2,
                              lsenv_offset_of_gpr(lsenv, rax_index),
@@ -744,18 +822,25 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
                                     is_in ? ft_io_in_helper(bytes) :
                                             ft_io_out_helper(bytes),
                                     1u << 0, static_context);
+        int result = la_a0;
+        if (is_in && (tb->cflags & CF_USE_ICOUNT)) {
+            result = la_t1;
+            FT_LA_OR_EMIT(&out, result, la_a0, la_zero);
+        }
         ft_emit_io_can_do(&out, tb, false);
 
         if (is_in) {
-            ft_emit_load_env(&out, la_a1,
-                             lsenv_offset_of_gpr(lsenv, rax_index),
-                             FT_LA_OPCODE_LD_D);
-            if (bytes == 1) {
-                FT_LA_BSTRINS_D_EMIT(&out, la_a1, la_a0, 7, 0);
-            } else if (bytes == 2) {
-                FT_LA_BSTRINS_D_EMIT(&out, la_a1, la_a0, 15, 0);
+            if (bytes == 4) {
+                FT_LA_BSTRPICK_D_EMIT(&out, la_a1, result, 31, 0);
             } else {
-                FT_LA_BSTRPICK_D_EMIT(&out, la_a1, la_a0, 31, 0);
+                ft_emit_load_env(&out, la_a1,
+                                 lsenv_offset_of_gpr(lsenv, rax_index),
+                                 FT_LA_OPCODE_LD_D);
+                if (bytes == 1) {
+                    FT_LA_BSTRINS_D_EMIT(&out, la_a1, result, 7, 0);
+                } else {
+                    FT_LA_BSTRINS_D_EMIT(&out, la_a1, result, 15, 0);
+                }
             }
             ft_emit_store_env(&out, la_a1,
                               lsenv_offset_of_gpr(lsenv, rax_index),
@@ -784,11 +869,9 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
             ft_emit_raise_exception(&out, pc, EXCP0D_GPF);
             break;
         }
-        if (fields->modrm_mod == 3 ||
-            !ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+        if (!ft_emit_descriptor_addr(&out, fields, pc, &addr, &offset)) {
             return 0;
         }
-        offset = ft_mem_access_offset(fields, addr);
         code64 = (tb->flags & HF_CS64_MASK) != 0;
         base_bytes = code64 ? 8 : 4;
         if (!ft_emit_load_addr_bytes(&out, addr, offset, la_t2, 2) ||
@@ -817,11 +900,20 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         int addr;
         int offset;
 
-        if (fields->modrm_mod == 3 ||
-            !ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+        if (!tb) {
             return 0;
         }
-        offset = ft_mem_access_offset(fields, addr);
+        int base_bytes = (tb->flags & HF_CS64_MASK) ? 8 : 4;
+#ifndef QUICKTRANS_LATU
+        if ((tb->flags & HF_UMIP_MASK) && (tb->flags & HF_CPL_MASK)) {
+            ft_emit_raise_exception(&out, pc, EXCP0D_GPF);
+            break;
+        }
+#endif
+
+        if (!ft_emit_descriptor_addr(&out, fields, pc, &addr, &offset)) {
+            return 0;
+        }
         ft_emit_load_env(&out, la_t2,
                          fields->kind == FT_SGDT ?
                          ft_lsenv_offset_of_gdtr_limit(lsenv) :
@@ -833,7 +925,7 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
                          ft_lsenv_offset_of_idtr_base(lsenv),
                          FT_LA_OPCODE_LD_D);
         if (!ft_emit_store_addr_bytes(&out, pc, addr, offset, la_t2, 2) ||
-            !ft_emit_store_addr_bytes(&out, pc, addr, offset + 2, la_t3, 8)) {
+            !ft_emit_store_addr_bytes(&out, pc, addr, offset + 2, la_t3, base_bytes)) {
             return 0;
         }
         break;
@@ -891,6 +983,12 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
             ft_emit_raise_illop(&out, pc);
             break;
         }
+#ifndef QUICKTRANS_LATU
+        if (tb && (tb->flags & HF_UMIP_MASK) && (tb->flags & HF_CPL_MASK)) {
+            ft_emit_raise_exception(&out, pc, EXCP0D_GPF);
+            break;
+        }
+#endif
         ft_emit_load_env(&out, la_t0,
                          fields->kind == FT_SLDT ?
                          ft_lsenv_offset_of_ldtr_selector(lsenv) :
@@ -913,6 +1011,12 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         }
         break;
     case FT_SMSW:
+#ifndef QUICKTRANS_LATU
+        if (tb && (tb->flags & HF_UMIP_MASK) && (tb->flags & HF_CPL_MASK)) {
+            ft_emit_raise_exception(&out, pc, EXCP0D_GPF);
+            break;
+        }
+#endif
         ft_emit_load_env(&out, la_t0, ft_lsenv_offset_of_cr0(lsenv),
                          FT_LA_OPCODE_LD_D);
         if (fields->modrm_mod != 3) {
@@ -955,21 +1059,6 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         ft_emit_tu_indirect_dispatch_exit(tb, &out, la_t0, la_t1);
         return out - code;
     case FT_CLAC:
-        if (!tb) {
-            return 0;
-        }
-        if (!(((CPUX86State *)lsenv->cpu_state)->features[FEAT_7_0_EBX] &
-              CPUID_7_0_EBX_SMAP) || (tb->flags & HF_CPL_MASK)) {
-            ft_emit_raise_illop(&out, pc);
-            break;
-        }
-        ft_emit_load_env(&out, la_t0, lsenv_offset_of_eflags(lsenv),
-                         FT_LA_OPCODE_LD_WU);
-        ft_emit_li32(&out, la_t1, AC_MASK);
-        FT_LA_ANDN_EMIT(&out, la_t0, la_t0, la_t1);
-        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eflags(lsenv),
-                          FT_LA_OPCODE_ST_W);
-        break;
     case FT_STAC:
         if (!tb) {
             return 0;
@@ -982,10 +1071,20 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         ft_emit_load_env(&out, la_t0, lsenv_offset_of_eflags(lsenv),
                          FT_LA_OPCODE_LD_WU);
         ft_emit_li32(&out, la_t1, AC_MASK);
-        FT_LA_OR_EMIT(&out, la_t0, la_t0, la_t1);
+        if (fields->kind == FT_CLAC) {
+            FT_LA_ANDN_EMIT(&out, la_t0, la_t0, la_t1);
+        } else {
+            FT_LA_OR_EMIT(&out, la_t0, la_t0, la_t1);
+        }
         ft_emit_store_env(&out, la_t0, lsenv_offset_of_eflags(lsenv),
                           FT_LA_OPCODE_ST_W);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        ft_emit_li64(&out, la_t0, pc + fields->size);
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_t0, la_t1);
+        return out - code;
+#else
         break;
+#endif
     case FT_INVD:
     case FT_WBINVD:
         if (!tb) {
@@ -1004,7 +1103,6 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         bool code64;
         int addr;
         int offset;
-        int saved_addr;
 
         if (!tb || fields->modrm_mod == 3) {
             return 0;
@@ -1017,29 +1115,31 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
             return 0;
         }
         offset = ft_mem_access_offset(fields, addr);
-        saved_addr = scs_enabled() ? la_a2 : la_a3;
         if (offset) {
             if (ft_fits_simm12(offset)) {
-                FT_LA_ADDI_D_EMIT(&out, saved_addr, addr, offset);
+                FT_LA_ADDI_D_EMIT(&out, la_t0, addr, offset);
             } else {
                 if (!ft_emit_li32(&out, la_t2, (uint32_t)offset)) {
                     return 0;
                 }
-                FT_LA_ADD_D_EMIT(&out, saved_addr, addr, la_t2);
+                FT_LA_ADD_D_EMIT(&out, la_t0, addr, la_t2);
             }
         } else {
-            FT_LA_OR_EMIT(&out, saved_addr, addr, la_zero);
+            FT_LA_OR_EMIT(&out, la_t0, addr, la_zero);
         }
         code64 = (tb->flags & HF_CS64_MASK) != 0;
         if (!code64) {
-            FT_LA_BSTRPICK_D_EMIT(&out, saved_addr, saved_addr, 31, 0);
+            FT_LA_BSTRPICK_D_EMIT(&out, la_t0, la_t0, 31, 0);
         }
+        ft_emit_store_env(&out, la_t0, offsetof(CPUX86State, tmparea[0]),
+                          FT_LA_OPCODE_ST_D);
 
         ft_emit_li64(&out, la_t0, pc);
         ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
                           FT_LA_OPCODE_ST_D);
         static_context = ft_emit_default_helper_prologue(&out, false);
-        FT_LA_OR_EMIT(&out, la_a1, saved_addr, la_zero);
+        ft_emit_load_env(&out, la_a1, offsetof(CPUX86State, tmparea[0]),
+                         FT_LA_OPCODE_LD_D);
         ft_emit_cpu_env_ptr(&out, la_a0);
         ft_emit_default_helper_call(&out, (void *)helper_flush_page,
                                     1u << 0, static_context);
@@ -1140,9 +1240,10 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         ft_emit_default_helper_call(&out, (void *)helper_rsm,
                                     1u << 0, static_context);
         ft_emit_nofp_helper_epilogue(&out, static_context);
-        ft_emit_load_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
+        ft_emit_load_env(&out, la_a4, lsenv_offset_of_eip(lsenv),
                          FT_LA_OPCODE_LD_D);
-        return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+        return out - code;
     }
 #else
         return 0;
@@ -1179,20 +1280,15 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         int data_bytes = fields->prefix2 == dt_X86_PREFIX_OPSIZE ? 2 : 4;
 #ifndef QUICKTRANS_LATU
         bool static_context;
-        bool use_static_context;
-        int selector;
+        const int selector = la_a2;
 #endif
 
         if (!tb || dst < 0 || dst >= GPR_NUM ||
-            fields->modrm_mod == 3 || ft_rex_w(fields) ||
-            !ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+            ft_rex_w(fields) ||
+            !ft_emit_descriptor_addr(&out, fields, pc, &addr, &offset)) {
             return 0;
         }
-        offset = ft_mem_access_offset(fields, addr);
-#ifndef QUICKTRANS_LATU
-        use_static_context = scs_enabled();
-        selector = use_static_context ? la_a2 : la_a3;
-#else
+#ifdef QUICKTRANS_LATU
         const int selector = la_t3;
 #endif
         if (!ft_emit_load_addr_bytes(&out, addr, offset, la_t2,
@@ -1205,15 +1301,19 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         ft_emit_store_env(&out, la_t2,
                           offsetof(CPUX86State, tmparea[0]),
                           FT_LA_OPCODE_ST_D);
+        ft_emit_store_env(&out, selector,
+                          offsetof(CPUX86State, tmparea[1]),
+                          FT_LA_OPCODE_ST_D);
+        ft_emit_li64(&out, la_t0, pc);
+        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
+                          FT_LA_OPCODE_ST_D);
         static_context = ft_emit_nofp_helper_prologue(&out);
-        lsassert(static_context == use_static_context);
         ft_emit_cpu_env_ptr(&out, la_a0);
         FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero,
                           fields->kind == FT_LFS ? fs_index :
                           fields->kind == FT_LGS ? gs_index : ss_index);
-        if (!static_context) {
-            FT_LA_OR_EMIT(&out, la_a2, selector, la_zero);
-        }
+        ft_emit_load_env(&out, la_a2, offsetof(CPUX86State, tmparea[1]),
+                         FT_LA_OPCODE_LD_D);
         ft_emit_default_helper_call(&out, (void *)helper_load_seg,
                                     1u << 0, static_context);
         ft_emit_nofp_helper_epilogue(&out, static_context);
@@ -1524,6 +1624,11 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
     }
     case FT_HELPER_FXSAVE:
     case FT_HELPER_FXRSTOR:
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (tb && (tb->flags & (HF_EM_MASK | HF_TS_MASK))) {
+            return 0;
+        }
+#endif
         if (!ft_emit_fxsave_restore_helper(
                 &out, fields, pc, fields->kind == FT_HELPER_FXRSTOR)) {
             return 0;
@@ -1549,6 +1654,7 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         }
         if (fields->kind == FT_HELPER_XRSTOR) {
             /* The helper restored guest r8/r9 in t0/t1 already. */
+            ft_emit_lats_ras_tp_clear(&out);
             ft_emit_li64(&out, la_a4, pc + fields->size);
             ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
             return out - code;
@@ -1599,6 +1705,9 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
     }
     case FT_HELPER_SYSENTER:
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    {
+        bool static_context;
+
         if (!tb) {
             return 0;
         }
@@ -1606,21 +1715,27 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
             ft_emit_raise_exception(&out, pc, EXCP0D_GPF);
             break;
         }
-        ft_emit_helper_prologue(&out);
         ft_emit_li64(&out, la_t0, pc);
         ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
                           FT_LA_OPCODE_ST_D);
+        static_context = ft_emit_default_helper_prologue(&out, false);
         ft_emit_cpu_env_ptr(&out, la_a0);
-        ft_emit_host_call(&out, (void *)helper_sysenter, 1u << 0);
-        ft_emit_helper_epilogue(&out);
-        ft_emit_load_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
+        ft_emit_default_helper_call(&out, (void *)helper_sysenter,
+                                    1u << 0, static_context);
+        ft_emit_default_helper_epilogue(&out, static_context, false);
+        ft_emit_load_env(&out, la_a4, lsenv_offset_of_eip(lsenv),
                          FT_LA_OPCODE_LD_D);
-        return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+        return out - code;
+    }
 #else
         return 0;
 #endif
     case FT_HELPER_SYSEXIT:
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    {
+        bool static_context;
+
         if (!tb) {
             return 0;
         }
@@ -1628,23 +1743,33 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
             ft_emit_raise_exception(&out, pc, EXCP0D_GPF);
             break;
         }
-        ft_emit_helper_prologue(&out);
         ft_emit_li64(&out, la_t0, pc);
         ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
                           FT_LA_OPCODE_ST_D);
+        static_context = ft_emit_default_helper_prologue(&out, false);
         ft_emit_cpu_env_ptr(&out, la_a0);
         FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero,
                           fields->prefix2 == dt_X86_PREFIX_OPSIZE ? 0 : 1);
-        ft_emit_host_call(&out, (void *)helper_sysexit, 1u << 0);
-        ft_emit_helper_epilogue(&out);
-        ft_emit_load_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
+        ft_emit_default_helper_call(&out, (void *)helper_sysexit,
+                                    1u << 0, static_context);
+        ft_emit_default_helper_epilogue(&out, static_context, false);
+        ft_emit_load_env(&out, la_a4, lsenv_offset_of_eip(lsenv),
                          FT_LA_OPCODE_LD_D);
-        return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+        return out - code;
+    }
 #else
         return 0;
 #endif
     case FT_HELPER_SYSRET:
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    {
+        bool static_context;
+
+        if (tb && !(tb->flags & HF_CPL_MASK) &&
+            !getenv("LATX_QUICKTRANS_STRICT")) {
+            return 0;
+        }
         if (!tb) {
             return 0;
         }
@@ -1652,23 +1777,72 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
             ft_emit_raise_exception(&out, pc, EXCP0D_GPF);
             break;
         }
-        ft_emit_helper_prologue(&out);
         ft_emit_li64(&out, la_t0, pc);
         ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
                           FT_LA_OPCODE_ST_D);
+        static_context = ft_emit_default_helper_prologue(&out, false);
         ft_emit_cpu_env_ptr(&out, la_a0);
         FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero,
                           (fields->rex_bits & 8) ? 2 :
                           (fields->prefix2 == dt_X86_PREFIX_OPSIZE ? 0 : 1));
-        ft_emit_host_call(&out, (void *)helper_sysret, 1u << 0);
-        ft_emit_helper_epilogue(&out);
-        ft_emit_load_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
+        ft_emit_default_helper_call(&out, (void *)helper_sysret,
+                                    1u << 0, static_context);
+        ft_emit_default_helper_epilogue(&out, static_context, false);
+        ft_emit_load_env(&out, la_a4, lsenv_offset_of_eip(lsenv),
                          FT_LA_OPCODE_LD_D);
-        return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+        return out - code;
+    }
 #else
         return 0;
 #endif
     case FT_HELPER_GPF:
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (fields->id == dt_X86_INS_HLT && tb &&
+            (tb->flags & (HF_CS64_MASK | HF_CPL_MASK)) == HF_CS64_MASK) {
+            bool static_context;
+
+            /* helper_hlt advances EIP by the decoded length before sleeping. */
+            ft_emit_li64(&out, la_a4, pc);
+            ft_emit_store_env(&out, la_a4, lsenv_offset_of_eip(lsenv),
+                              FT_LA_OPCODE_ST_D);
+            static_context = ft_emit_default_helper_prologue(&out, false);
+            ft_emit_cpu_env_ptr(&out, la_a0);
+            FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, fields->size);
+            ft_emit_default_helper_call(&out, (void *)helper_hlt,
+                                        1u << 0, static_context);
+            FT_LA_BREAK_EMIT(&out, 0);
+            return out - code;
+        }
+        if (tb && (tb->flags & (HF_CS64_MASK | HF_CPL_MASK)) == HF_CS64_MASK &&
+            (fields->id == dt_X86_INS_CLI || fields->id == dt_X86_INS_STI)) {
+            bool enable = fields->id == dt_X86_INS_STI;
+            if (enable && !inhibit_irq_hflags()) {
+                return 0;
+            }
+            ft_emit_load_env(&out, la_a4, lsenv_offset_of_eflags(lsenv),
+                             FT_LA_OPCODE_LD_WU);
+            if (enable) {
+                FT_LA_ORI_EMIT(&out, la_a4, la_a4, IF_MASK);
+            } else {
+                FT_LA_ORI_EMIT(&out, la_a5, la_zero, IF_MASK);
+                FT_LA_ANDN_EMIT(&out, la_a4, la_a4, la_a5);
+            }
+            ft_emit_store_env(&out, la_a4, lsenv_offset_of_eflags(lsenv),
+                              FT_LA_OPCODE_ST_W);
+            if (enable && !(tb->flags & HF_INHIBIT_IRQ_MASK)) {
+                ft_emit_load_env(&out, la_a4, ft_lsenv_offset_of_hflags(lsenv),
+                                 FT_LA_OPCODE_LD_WU);
+                ft_emit_li64(&out, la_a5, HF_INHIBIT_IRQ_MASK);
+                FT_LA_OR_EMIT(&out, la_a4, la_a4, la_a5);
+                ft_emit_store_env(&out, la_a4, ft_lsenv_offset_of_hflags(lsenv),
+                                  FT_LA_OPCODE_ST_W);
+            }
+            ft_emit_li64(&out, la_a4, pc + fields->size);
+            ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+            return out - code;
+        }
+#endif
         ft_emit_raise_exception(&out, pc, EXCP0D_GPF);
         break;
     case FT_HELPER_INT:
@@ -1679,9 +1853,39 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         break;
     case FT_HELPER_IRET:
     case FT_HELPER_IRETD:
+#ifdef CONFIG_SOFTMMU
+    case FT_HELPER_IRETQ:
     {
-        int shift = fields->kind == FT_HELPER_IRET ? 0 :
-                    1;
+        int shift = fields->kind == FT_HELPER_IRETQ ? 2 :
+                    fields->kind == FT_HELPER_IRETD ? 1 : 0;
+        bool static_context;
+
+        /* Keep the native kernel return sequence in normal LATS mode. */
+        if (fields->kind == FT_HELPER_IRETQ && tb &&
+            !(tb->flags & HF_CPL_MASK) && !getenv("LATX_QUICKTRANS_STRICT")) {
+            return 0;
+        }
+        if (!tb) {
+            return 0;
+        }
+        ft_emit_li64(&out, la_t0, pc);
+        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
+                          FT_LA_OPCODE_ST_D);
+        static_context = ft_emit_default_helper_prologue(&out, false);
+        ft_emit_cpu_env_ptr(&out, la_a0);
+        FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, shift);
+        ft_emit_li64(&out, la_a2, pc + fields->size);
+        ft_emit_default_helper_call(&out, (void *)helper_iret_protected,
+                                    1u << 0, static_context);
+        ft_emit_default_helper_epilogue(&out, static_context, false);
+        ft_emit_load_env(&out, la_a4, lsenv_offset_of_eip(lsenv),
+                         FT_LA_OPCODE_LD_D);
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+        return out - code;
+    }
+#else
+    {
+        int shift = fields->kind == FT_HELPER_IRET ? 0 : 1;
 
         ft_emit_helper_prologue(&out);
         ft_emit_li64(&out, la_t0, pc);
@@ -1697,20 +1901,6 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
     }
     case FT_HELPER_IRETQ:
-#ifdef CONFIG_SOFTMMU
-        ft_emit_helper_prologue(&out);
-        ft_emit_li64(&out, la_t0, pc);
-        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
-                          FT_LA_OPCODE_ST_D);
-        ft_emit_cpu_env_ptr(&out, la_a0);
-        FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, 2);
-        ft_emit_li64(&out, la_a2, pc + fields->size);
-        ft_emit_host_call(&out, (void *)helper_iret_protected, 1u << 0);
-        ft_emit_helper_epilogue(&out);
-        ft_emit_load_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
-                         FT_LA_OPCODE_LD_D);
-        return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
-#else
         FT_LA_LD_D_EMIT(&out, la_t4, ft_gpr(rsp_index), 0);
         FT_LA_OR_EMIT(&out, la_r21, la_t4, la_zero);
         FT_LA_LD_HU_EMIT(&out, la_t2, ft_gpr(rsp_index), 8);
@@ -1722,7 +1912,7 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
                           FT_LA_OPCODE_ST_W);
 #endif
         FT_LA_LD_D_EMIT(&out, la_t0, ft_gpr(rsp_index), 16);
-        if (!ft_emit_apply_popfq(&out, tb)) {
+        if (!ft_emit_apply_popfq(&out, tb, 64)) {
             return 0;
         }
         FT_LA_LD_HU_EMIT(&out, la_t2, ft_gpr(rsp_index), 32);
@@ -1738,111 +1928,96 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         return ft_emit_helper_indirect_exit(&out, tb, code, la_r21, false);
 #endif
     case FT_HELPER_LCALL:
-    {
-#ifdef CONFIG_SOFTMMU
-        ft_emit_helper_prologue(&out);
-        ft_emit_cpu_env_ptr(&out, la_a0);
-        ft_emit_li32(&out, la_a1, fields->imm & 0xffff);
-        ft_emit_li64(&out, la_a2, fields->imm64);
-        FT_LA_ADDI_D_EMIT(&out, la_a3, la_zero,
-                          fields->alu_width == 32 ? 1 : 0);
-        ft_emit_li64(&out, la_a4, pc + fields->size);
-        /* la_t0 aliases the fifth ABI argument in LATS system mode. */
-        ft_emit_host_call_via(&out, (void *)helper_lcall_protected,
-                              1u << 0, la_t4);
-        ft_emit_helper_epilogue(&out);
-        ft_emit_load_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
-                         FT_LA_OPCODE_LD_D);
-        return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
-#else
-        return 0;
-#endif
-    }
     case FT_HELPER_LJMP:
     {
-        if (fields->modrm < 0) {
 #ifdef CONFIG_SOFTMMU
-            ft_emit_helper_prologue(&out);
-            ft_emit_cpu_env_ptr(&out, la_a0);
+        bool call = fields->kind == FT_HELPER_LCALL;
+        bool memory = fields->modrm >= 0;
+        int width = fields->alu_width;
+        bool static_context;
+
+        if (!tb || !(tb->flags & HF_PE_MASK) || (tb->flags & HF_VM_MASK) ||
+            (width != 16 && width != 32 && width != 64) ||
+            (call && memory)) {
+            return 0;
+        }
+        if (memory) {
+            int addr;
+
+            if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+                return 0;
+            }
+            int offset = ft_mem_access_offset(fields, addr);
+            if (ft_fits_simm12(offset)) {
+                FT_LA_ADDI_D_EMIT(&out, la_t4, addr, offset);
+            } else {
+                int disp = ft_scratch_avoid3(addr, la_t4, -1);
+                if (!ft_emit_li32(&out, disp, (uint32_t)offset)) {
+                    return 0;
+                }
+                FT_LA_ADD_D_EMIT(&out, la_t4, addr, disp);
+            }
+            /* Both guest reads must finish before entering the host context. */
+            if (width == 64) {
+                FT_LA_LD_D_EMIT(&out, la_a2, la_t4, 0);
+            } else if (width == 32) {
+                FT_LA_LD_WU_EMIT(&out, la_a2, la_t4, 0);
+            } else {
+                FT_LA_LD_HU_EMIT(&out, la_a2, la_t4, 0);
+            }
+            FT_LA_LD_HU_EMIT(&out, la_a1, la_t4, width / 8);
+            ft_emit_store_env(&out, la_a2, offsetof(CPUX86State, tmparea[0]),
+                              FT_LA_OPCODE_ST_D);
+            ft_emit_store_env(&out, la_a1, offsetof(CPUX86State, tmparea[1]),
+                              FT_LA_OPCODE_ST_D);
+        }
+
+        ft_emit_li64(&out, la_t0, pc);
+        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
+                          FT_LA_OPCODE_ST_D);
+        static_context = ft_emit_default_helper_prologue(&out, false);
+        ft_emit_cpu_env_ptr(&out, la_a0);
+        if (memory) {
+            ft_emit_load_env(&out, la_a2, offsetof(CPUX86State, tmparea[0]),
+                             FT_LA_OPCODE_LD_D);
+            ft_emit_load_env(&out, la_a1, offsetof(CPUX86State, tmparea[1]),
+                             FT_LA_OPCODE_LD_D);
+        } else {
             ft_emit_li32(&out, la_a1, fields->imm & 0xffff);
             ft_emit_li64(&out, la_a2, fields->imm64);
-            ft_emit_li64(&out, la_a3, pc + fields->size);
-            ft_emit_host_call(&out, (void *)helper_ljmp_protected, 1u << 0);
-            ft_emit_helper_epilogue(&out);
-            ft_emit_load_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
-                             FT_LA_OPCODE_LD_D);
-            return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
-#else
-            return 0;
-#endif
         }
+        if (call) {
+            FT_LA_ADDI_D_EMIT(&out, la_a3, la_zero, width == 32);
+            ft_emit_li64(&out, la_a4, pc + fields->size);
+            /* Keep the fifth argument (a4) live across helper address setup. */
+            ft_emit_default_helper_call_via(&out, (void *)helper_lcall_protected,
+                                            1u << 0, la_t4, static_context);
+        } else {
+            ft_emit_li64(&out, la_a3, pc + fields->size);
+            ft_emit_default_helper_call(&out, (void *)helper_ljmp_protected,
+                                        1u << 0, static_context);
+        }
+        ft_emit_default_helper_epilogue(&out, static_context, false);
+        ft_emit_load_env(&out, la_a4, lsenv_offset_of_eip(lsenv),
+                         FT_LA_OPCODE_LD_D);
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+        return out - code;
+#else
         int addr;
         int offset;
 
-#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
-        if (fields->alu_width == 16 || fields->alu_width == 32) {
-            int bytes = fields->alu_width / 8;
-            bool static_context;
-
-            if (!tb || !(tb->flags & HF_PE_MASK) || (tb->flags & HF_VM_MASK) ||
-                !ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
-                return 0;
-            }
-            offset = ft_mem_access_offset(fields, addr);
-            if (!ft_fits_simm12(offset)) {
-                return 0;
-            }
-            /* Read the guest pointer before switching to the helper ASID. */
-            FT_LA_ADDI_D_EMIT(&out, la_a4, addr, offset);
-            if (bytes == 2) {
-                FT_LA_LD_HU_EMIT(&out, la_a2, la_a4, 0);
-            } else {
-                FT_LA_LD_WU_EMIT(&out, la_a2, la_a4, 0);
-            }
-            FT_LA_LD_HU_EMIT(&out, la_a3, la_a4, bytes);
-            FT_LA_BSTRINS_D_EMIT(&out, la_a2, la_a3, 47, 32);
-            ft_emit_store_env(&out, la_a2, offsetof(CPUX86State, tmparea[0]),
-                              FT_LA_OPCODE_ST_D);
-            static_context = ft_emit_default_helper_prologue(&out, false);
-            ft_emit_load_env(&out, la_a2, offsetof(CPUX86State, tmparea[0]),
-                             FT_LA_OPCODE_LD_D);
-            FT_LA_SRLI_D_EMIT(&out, la_a1, la_a2, 32);
-            FT_LA_BSTRPICK_D_EMIT(&out, la_a2, la_a2, 31, 0);
-            ft_emit_li64(&out, la_a3, pc + fields->size);
-            ft_emit_cpu_env_ptr(&out, la_a0);
-            ft_emit_default_helper_call(&out, (void *)helper_ljmp_protected,
-                                        1u << 0, static_context);
-            ft_emit_default_helper_epilogue(&out, static_context, false);
-            /* A far jump can change CS and the target's decode mode. */
-            ft_emit_load_env(&out, la_a4, lsenv_offset_of_eip(lsenv),
-                             FT_LA_OPCODE_LD_D);
-            ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
-            return out - code;
+        if (fields->kind == FT_HELPER_LCALL || fields->modrm < 0) {
+            return 0;
         }
-#endif
 #ifndef QUICKTRANS_LATU
         if (fields->alu_width != 64) {
             return 0;
         }
 #endif
-#ifdef CONFIG_SOFTMMU
-        ft_emit_helper_prologue(&out);
-#endif
         if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
             return 0;
         }
         offset = ft_mem_access_offset(fields, addr);
-#ifdef CONFIG_SOFTMMU
-        FT_LA_LD_D_EMIT(&out, la_a2, addr, offset);
-        FT_LA_LD_HU_EMIT(&out, la_a1, addr, offset + 8);
-        ft_emit_li64(&out, la_a3, pc + fields->size);
-        ft_emit_cpu_env_ptr(&out, la_a0);
-        ft_emit_host_call(&out, (void *)helper_ljmp_protected, 1u << 0);
-        ft_emit_helper_epilogue(&out);
-        ft_emit_load_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
-                         FT_LA_OPCODE_LD_D);
-        return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
-#else
 #ifdef QUICKTRANS_LATU
         int bytes = fields->alu_width / 8;
         /* Keep the address out of selector/scratch registers and make the
@@ -1872,20 +2047,30 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
     }
     case FT_HELPER_RETFQ:
 #ifdef CONFIG_SOFTMMU
-        ft_emit_helper_prologue(&out);
+    {
+        bool static_context;
+
+        if (!tb) {
+            return 0;
+        }
         ft_emit_li64(&out, la_t0, pc);
         ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
                           FT_LA_OPCODE_ST_D);
+        static_context = ft_emit_default_helper_prologue(&out, false);
         ft_emit_cpu_env_ptr(&out, la_a0);
         FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero,
                           fields->alu_width == 16 ? 0 :
                           fields->alu_width == 32 ? 1 : 2);
         ft_emit_li32(&out, la_a2, fields->imm & 0xffff);
-        ft_emit_host_call(&out, (void *)helper_lret_protected, 1u << 0);
-        ft_emit_helper_epilogue(&out);
-        ft_emit_load_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
+        ft_emit_default_helper_call(&out, (void *)helper_lret_protected,
+                                    1u << 0, static_context);
+        ft_emit_default_helper_epilogue(&out, static_context, false);
+        ft_emit_load_env(&out, la_a4, lsenv_offset_of_eip(lsenv),
                          FT_LA_OPCODE_LD_D);
-        return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
+        /* The helper may change CS, privilege and operand size. */
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+        return out - code;
+    }
 #else
         {
 #ifdef QUICKTRANS_LATU
@@ -1942,7 +2127,17 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         FT_LA_BSTRPICK_D_EMIT(&out, la_a1, ft_gpr(rcx_index), 31, 0);
         ft_emit_default_helper_call(&out, (void *)helper_xgetbv, 1u << 0,
                                     static_context);
+        if (!static_context) {
+            ft_emit_store_env(&out, la_a0,
+                              offsetof(CPUX86State, tmparea[0]),
+                              FT_LA_OPCODE_ST_D);
+        }
         ft_emit_default_helper_epilogue(&out, static_context, false);
+        if (!static_context) {
+            ft_emit_load_env(&out, la_a0,
+                             offsetof(CPUX86State, tmparea[0]),
+                             FT_LA_OPCODE_LD_D);
+        }
         FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rax_index), la_a0, 31, 0);
         FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rdx_index), la_a0, 63, 32);
         break;
@@ -1989,6 +2184,20 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         return 0;
     }
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (fields->kind == FT_HELPER_LDMXCSR ||
+        fields->kind == FT_HELPER_FXRSTOR ||
+        fields->kind == FT_HELPER_FNSAVE) {
+        if (!tb) {
+            return 0;
+        }
+        if (fields->kind != FT_HELPER_FNSAVE) {
+            ft_emit_lats_ras_tp_clear(&out);
+        }
+        ft_emit_li64(&out, la_a4, pc + fields->size);
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
+    }
+#endif
     return (out - code);
 }
 
@@ -2587,6 +2796,71 @@ static int ft_emit_latu_pcmp_helper(uint32_t **out,
 }
 #endif
 
+#if !defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
+static void ft_emit_env_field_addr(uint32_t **out, int dst, int offset)
+{
+#ifdef CONFIG_SOFTMMU
+    int env_reg = la_a5;
+#else
+    int env_reg = ft_scratch_avoid3(dst, -1, -1);
+#endif
+    ft_emit_cpu_env_ptr(out, env_reg);
+    ft_emit_li64(out, dst, (uint64_t)(int64_t)offset);
+    FT_LA_ADD_D_EMIT(out, dst, env_reg, dst);
+}
+
+static int ft_emit_lats_pcmp_helper(uint32_t **out,
+                                    const FastTemplateFields *fields,
+                                    target_ulong pc, void *func,
+                                    bool explicit_length)
+{
+    uint32_t *start = *out;
+    bool static_context;
+    uint32_t ctrl = (uint32_t)fields->imm;
+    int dst = ft_modrm_reg_index(fields);
+    int src_xmm = -1;
+
+    if (dst >= XMM_NUM || fields->imm < 0 || fields->imm > 0xff) {
+        return 0;
+    }
+
+    if (fields->modrm_mod == 3) {
+        src_xmm = ft_modrm_rm_index(fields);
+        if (src_xmm >= XMM_NUM) {
+            return 0;
+        }
+    } else {
+        int addr;
+
+        if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
+            return 0;
+        }
+        /* Stage memory operand in env->temp128 so neither guest XMMs nor
+         * caller-saved vscratch ($f8) need preservation across the C call. */
+        FT_LA_VLD_EMIT(out, ft_vscratch, addr,
+                       ft_mem_access_offset(fields, addr));
+        ft_emit_env_field_addr(out, la_a2, offsetof(CPUX86State, temp128));
+        FT_LA_VST_EMIT(out, ft_vscratch, la_a2, 0);
+    }
+
+    if (explicit_length && fields->rex >= 0 && (fields->rex & 8)) {
+        ctrl |= 1u << 8;
+    }
+    static_context = ft_emit_default_helper_prologue(out, true);
+    ft_emit_cpu_env_ptr(out, la_a0);
+    ft_emit_xmm_env_addr(out, la_a1, dst);
+    if (src_xmm >= 0) {
+        ft_emit_xmm_env_addr(out, la_a2, src_xmm);
+    } else {
+        ft_emit_env_field_addr(out, la_a2, offsetof(CPUX86State, temp128));
+    }
+    ft_emit_li64(out, la_a3, ctrl);
+    ft_emit_default_helper_call(out, func, 0x7, static_context);
+    ft_emit_default_helper_epilogue(out, static_context, true);
+    return *out - start;
+}
+#endif
+
 static int ft_emit_call_pcmpistri_helper(uint32_t **out,
                                          const FastTemplateFields *fields,
                                          target_ulong pc)
@@ -2596,49 +2870,8 @@ static int ft_emit_call_pcmpistri_helper(uint32_t **out,
                                     (void *)helper_pcmpistri_xmm,
                                     false, true);
 #else
-    uint32_t *start = *out;
-    bool static_context;
-    int dst = ft_modrm_reg_index(fields);
-    int src;
-    int temp_xmm;
-
-    if (dst >= XMM_NUM || fields->imm < 0 || fields->imm > 0xff) {
-        return 0;
-    }
-
-    if (fields->modrm_mod == 3) {
-        src = ft_modrm_rm_index(fields);
-        if (src >= XMM_NUM) {
-            return 0;
-        }
-        temp_xmm = -1;
-    } else {
-        int addr;
-
-        temp_xmm = (dst + 1) & 7;
-        if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
-            return 0;
-        }
-        FT_LA_VOR_V_EMIT(out, ft_vscratch, ft_xmm(temp_xmm),
-                         ft_xmm(temp_xmm));
-        FT_LA_VLD_EMIT(out, ft_xmm(temp_xmm), addr,
-                       ft_mem_access_offset(fields, addr));
-        src = temp_xmm;
-    }
-
-    static_context = ft_emit_default_helper_prologue(out, true);
-    ft_emit_cpu_env_ptr(out, la_a0);
-    ft_emit_xmm_env_addr(out, la_a1, dst);
-    ft_emit_xmm_env_addr(out, la_a2, src);
-    ft_emit_li64(out, la_a3, (uint64_t)(uint32_t)fields->imm);
-    ft_emit_default_helper_call(out, (void *)helper_pcmpistri_xmm, 0x7,
-                                static_context);
-    ft_emit_default_helper_epilogue(out, static_context, true);
-
-    if (temp_xmm >= 0) {
-        FT_LA_VOR_V_EMIT(out, ft_xmm(temp_xmm), ft_vscratch, ft_vscratch);
-    }
-    return *out - start;
+    return ft_emit_lats_pcmp_helper(out, fields, pc,
+                                    (void *)helper_pcmpistri_xmm, false);
 #endif
 }
 
@@ -2651,52 +2884,8 @@ static int ft_emit_call_pcmpistrm_helper(uint32_t **out,
                                     (void *)helper_pcmpistrm_xmm,
                                     false, false);
 #else
-    uint32_t *start = *out;
-    bool static_context;
-    int dst = ft_modrm_reg_index(fields);
-    int src;
-    int temp_xmm;
-
-    if (dst >= XMM_NUM || fields->imm < 0 || fields->imm > 0xff) {
-        return 0;
-    }
-
-    if (fields->modrm_mod == 3) {
-        src = ft_modrm_rm_index(fields);
-        if (src >= XMM_NUM) {
-            return 0;
-        }
-        temp_xmm = -1;
-    } else {
-        int addr;
-
-        temp_xmm = (dst + 1) & 7;
-        if (temp_xmm == 0) {
-            temp_xmm = 1;
-        }
-        if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
-            return 0;
-        }
-        FT_LA_VOR_V_EMIT(out, ft_vscratch, ft_xmm(temp_xmm),
-                         ft_xmm(temp_xmm));
-        FT_LA_VLD_EMIT(out, ft_xmm(temp_xmm), addr,
-                       ft_mem_access_offset(fields, addr));
-        src = temp_xmm;
-    }
-
-    static_context = ft_emit_default_helper_prologue(out, true);
-    ft_emit_cpu_env_ptr(out, la_a0);
-    ft_emit_xmm_env_addr(out, la_a1, dst);
-    ft_emit_xmm_env_addr(out, la_a2, src);
-    ft_emit_li64(out, la_a3, (uint64_t)(uint32_t)fields->imm);
-    ft_emit_default_helper_call(out, (void *)helper_pcmpistrm_xmm, 0x7,
-                                static_context);
-    ft_emit_default_helper_epilogue(out, static_context, true);
-
-    if (temp_xmm >= 0) {
-        FT_LA_VOR_V_EMIT(out, ft_xmm(temp_xmm), ft_vscratch, ft_vscratch);
-    }
-    return *out - start;
+    return ft_emit_lats_pcmp_helper(out, fields, pc,
+                                    (void *)helper_pcmpistrm_xmm, false);
 #endif
 }
 
@@ -2709,56 +2898,8 @@ static int ft_emit_call_pcmpestrm_helper(uint32_t **out,
                                     (void *)helper_pcmpestrm_xmm,
                                     true, false);
 #else
-    uint32_t *start = *out;
-    bool static_context;
-    uint32_t ctrl = (uint32_t)fields->imm;
-    int dst = ft_modrm_reg_index(fields);
-    int src;
-    int temp_xmm;
-
-    if (dst >= XMM_NUM || fields->imm < 0 || fields->imm > 0xff) {
-        return 0;
-    }
-
-    if (fields->modrm_mod == 3) {
-        src = ft_modrm_rm_index(fields);
-        if (src >= XMM_NUM) {
-            return 0;
-        }
-        temp_xmm = -1;
-    } else {
-        int addr;
-
-        temp_xmm = (dst + 1) & 7;
-        if (temp_xmm == 0) {
-            temp_xmm = 1;
-        }
-        if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
-            return 0;
-        }
-        FT_LA_VOR_V_EMIT(out, ft_vscratch, ft_xmm(temp_xmm),
-                         ft_xmm(temp_xmm));
-        FT_LA_VLD_EMIT(out, ft_xmm(temp_xmm), addr,
-                       ft_mem_access_offset(fields, addr));
-        src = temp_xmm;
-    }
-
-    if (fields->rex >= 0 && (fields->rex & 8)) {
-        ctrl |= 1u << 8;
-    }
-    static_context = ft_emit_default_helper_prologue(out, true);
-    ft_emit_cpu_env_ptr(out, la_a0);
-    ft_emit_xmm_env_addr(out, la_a1, dst);
-    ft_emit_xmm_env_addr(out, la_a2, src);
-    ft_emit_li64(out, la_a3, ctrl);
-    ft_emit_default_helper_call(out, (void *)helper_pcmpestrm_xmm, 0x7,
-                                static_context);
-    ft_emit_default_helper_epilogue(out, static_context, true);
-
-    if (temp_xmm >= 0) {
-        FT_LA_VOR_V_EMIT(out, ft_xmm(temp_xmm), ft_vscratch, ft_vscratch);
-    }
-    return *out - start;
+    return ft_emit_lats_pcmp_helper(out, fields, pc,
+                                    (void *)helper_pcmpestrm_xmm, true);
 #endif
 }
 
@@ -2771,52 +2912,7 @@ static int ft_emit_call_pcmpestri_helper(uint32_t **out,
                                     (void *)helper_pcmpestri_xmm,
                                     true, true);
 #else
-    uint32_t *start = *out;
-    bool static_context;
-    uint32_t ctrl = (uint32_t)fields->imm;
-    int dst = ft_modrm_reg_index(fields);
-    int src;
-    int temp_xmm;
-
-    if (dst >= XMM_NUM || fields->imm < 0 || fields->imm > 0xff) {
-        return 0;
-    }
-
-    if (fields->modrm_mod == 3) {
-        src = ft_modrm_rm_index(fields);
-        if (src >= XMM_NUM) {
-            return 0;
-        }
-        temp_xmm = -1;
-    } else {
-        int addr;
-
-        temp_xmm = (dst + 1) & 7;
-        if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
-            return 0;
-        }
-        FT_LA_VOR_V_EMIT(out, ft_vscratch, ft_xmm(temp_xmm),
-                         ft_xmm(temp_xmm));
-        FT_LA_VLD_EMIT(out, ft_xmm(temp_xmm), addr,
-                       ft_mem_access_offset(fields, addr));
-        src = temp_xmm;
-    }
-
-    if (fields->rex >= 0 && (fields->rex & 8)) {
-        ctrl |= 1u << 8;
-    }
-    static_context = ft_emit_default_helper_prologue(out, true);
-    ft_emit_cpu_env_ptr(out, la_a0);
-    ft_emit_xmm_env_addr(out, la_a1, dst);
-    ft_emit_xmm_env_addr(out, la_a2, src);
-    ft_emit_li64(out, la_a3, ctrl);
-    ft_emit_default_helper_call(out, (void *)helper_pcmpestri_xmm, 0x7,
-                                static_context);
-    ft_emit_default_helper_epilogue(out, static_context, true);
-
-    if (temp_xmm >= 0) {
-        FT_LA_VOR_V_EMIT(out, ft_xmm(temp_xmm), ft_vscratch, ft_vscratch);
-    }
-    return *out - start;
+    return ft_emit_lats_pcmp_helper(out, fields, pc,
+                                    (void *)helper_pcmpestri_xmm, true);
 #endif
 }
