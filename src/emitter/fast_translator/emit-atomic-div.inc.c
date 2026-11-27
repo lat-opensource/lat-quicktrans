@@ -27,14 +27,21 @@ static bool ft_emit_imul_unary(uint32_t **out,
             !ft_emit_load_rm8(out, fields, pc, &src)) {
             return false;
         }
-        FT_LA_EXT_W_B_EMIT(out, la_t1, src);
+#ifdef QUICKTRANS_LATU
+        /* LD.B already sign-extends a memory operand. */
+        if (fields->modrm_mod == 3)
+#endif
+        {
+            FT_LA_EXT_W_B_EMIT(out, la_t1, src);
+            src = la_t1;
+        }
         FT_LA_EXT_W_B_EMIT(out, la_t2, ft_gpr(rax_index));
-        ft_emit_flag2_if_live(out, fields, FT_LA_OPCODE_X86MUL_B,
-                              la_t2, la_t1);
-        FT_LA_MUL_W_EMIT(out, la_t0, la_t2, la_t1);
+        ft_emit_flag2_if_live(out, fields, FT_LA_OPCODE_X86MUL_B, la_t2, src);
+        FT_LA_MUL_W_EMIT(out, la_t0, la_t2, src);
         FT_LA_BSTRINS_D_EMIT(out, ft_gpr(rax_index), la_t0, 15, 0);
         return true;
-    case FT_IMUL_RM16:
+    case FT_IMUL_RM16: {
+        int lhs = la_t2;
         if (ft_rex_w(fields) || fields->modrm_reg != 5 ||
             !ft_emit_load_rm16(out, fields, pc, &src)) {
             return false;
@@ -50,14 +57,27 @@ static bool ft_emit_imul_unary(uint32_t **out,
         FT_LA_EXT_W_H_EMIT(out, la_t1, src);
         src = la_t1;
 #endif
-        FT_LA_EXT_W_H_EMIT(out, la_t2, ft_gpr(rax_index));
-        ft_emit_flag2_if_live(out, fields, FT_LA_OPCODE_X86MUL_H,
-                              la_t2, src);
-        FT_LA_MUL_W_EMIT(out, la_t0, la_t2, src);
+#ifdef QUICKTRANS_LATU
+        if (fields->modrm_mod == 3 && ft_modrm_rm_index(fields) == rax_index) {
+            lhs = src;
+        } else
+#endif
+        {
+            FT_LA_EXT_W_H_EMIT(out, la_t2, ft_gpr(rax_index));
+        }
+        ft_emit_flag2_if_live(out, fields, FT_LA_OPCODE_X86MUL_H, lhs, src);
+        FT_LA_MUL_W_EMIT(out, la_t0, lhs, src);
+#ifdef QUICKTRANS_LATU
+        FT_LA_BSTRINS_D_EMIT(out, ft_gpr(rax_index), la_t0, 15, 0);
+        FT_LA_SRLI_D_EMIT(out, la_t1, la_t0, 16);
+        FT_LA_BSTRINS_D_EMIT(out, ft_gpr(rdx_index), la_t1, 15, 0);
+#else
         FT_LA_SRLI_D_EMIT(out, la_t1, la_t0, 16);
         FT_LA_BSTRINS_D_EMIT(out, ft_gpr(rdx_index), la_t1, 15, 0);
         FT_LA_BSTRINS_D_EMIT(out, ft_gpr(rax_index), la_t0, 15, 0);
+#endif
         return true;
+    }
     case FT_IMUL_RM32:
         if (ft_rex_w(fields) || fields->modrm_reg != 5 ||
             !ft_emit_load_rm32(out, fields, pc, &src)) {
@@ -105,12 +125,28 @@ static int ft_emit_mul_unary_template(const FastTemplateFields *fields,
     int src;
 
     if (fields->kind != FT_MUL_RM8 || ft_rex_w(fields) ||
-        fields->modrm_reg != 4 ||
-        !ft_emit_load_rm8(&out, fields, pc, &src)) {
+        fields->modrm_reg != 4) {
         return 0;
     }
 
-    FT_LA_BSTRPICK_D_EMIT(&out, la_t1, src, 7, 0);
+#ifdef QUICKTRANS_LATU
+    if (ft_modrm_rm_is_high8(fields)) {
+        src = ft_gpr(ft_modrm_rm_high8_base_index(fields));
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t1, src, 15, 8);
+    } else if (fields->modrm_mod != 3) {
+        int addr;
+        if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+            return 0;
+        }
+        FT_LA_LD_BU_EMIT(&out, la_t1, addr, ft_mem_access_offset(fields, addr));
+    } else
+#endif
+    {
+        if (!ft_emit_load_rm8(&out, fields, pc, &src)) {
+            return 0;
+        }
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t1, src, 7, 0);
+    }
     FT_LA_BSTRPICK_D_EMIT(&out, la_t2, ft_gpr(rax_index), 7, 0);
     ft_emit_flag2_if_live(&out, fields, FT_LA_OPCODE_X86MUL_BU,
                           la_t2, la_t1);
@@ -183,12 +219,23 @@ static bool ft_emit_imul_rm(uint32_t **out, const FastTemplateFields *fields,
     case FT_IMUL_R32_RM32_IMM32:
     case FT_IMUL_R32_RM32_IMM8:
         if (ft_rex_w(fields) ||
-            !ft_emit_load_rm32(out, fields, pc, &src) ||
-            !ft_emit_li32(out, la_t1, (uint32_t)fields->imm)) {
+            !ft_emit_load_rm32(out, fields, pc, &src)) {
             return false;
         }
         dst = ft_modrm_reg_index(fields);
         if (dst >= GPR_NUM) {
+            return false;
+        }
+#ifdef QUICKTRANS_LATU
+        /* The source load above must still run, even for a zero product. */
+        if (!fields->imm) {
+            ft_emit_flag2_if_live(out, fields, FT_LA_OPCODE_X86MUL_W,
+                                  src, la_zero);
+            FT_LA_OR_EMIT(out, ft_gpr(dst), la_zero, la_zero);
+            return true;
+        }
+#endif
+        if (!ft_emit_li32(out, la_t1, (uint32_t)fields->imm)) {
             return false;
         }
         ft_emit_flag2_if_live(out, fields, FT_LA_OPCODE_X86MUL_W,
@@ -220,6 +267,15 @@ static bool ft_emit_imul_rm(uint32_t **out, const FastTemplateFields *fields,
         if (dst >= GPR_NUM) {
             return false;
         }
+#ifdef QUICKTRANS_LATU
+        /* The source load above must still run, even for a zero product. */
+        if (!fields->imm) {
+            ft_emit_flag2_if_live(out, fields, FT_LA_OPCODE_X86MUL_H,
+                                  src, la_zero);
+            FT_LA_BSTRINS_D_EMIT(out, ft_gpr(dst), la_zero, 15, 0);
+            return true;
+        }
+#endif
         if (fields->kind == FT_IMUL_R16_RM16_IMM8) {
             FT_LA_ADDI_D_EMIT(out, la_t1, la_zero, (int8_t)fields->imm);
         } else {
@@ -1101,7 +1157,10 @@ static bool ft_emit_div_rm32(uint32_t **out, const FastTemplateFields *fields,
 #endif
     FT_LA_MOD_DU_EMIT(out, ft_gpr(rdx_index), la_t1, la_t0);
     FT_LA_DIV_DU_EMIT(out, ft_gpr(rax_index), la_t1, la_t0);
+    /* MOD.DU already returns less than the zero-extended 32-bit divisor. */
+#if !defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
     FT_LA_BSTRPICK_D_EMIT(out, ft_gpr(rdx_index), ft_gpr(rdx_index), 31, 0);
+#endif
     FT_LA_BSTRPICK_D_EMIT(out, ft_gpr(rax_index), ft_gpr(rax_index), 31, 0);
     return true;
 }
@@ -1165,6 +1224,9 @@ static bool ft_emit_div_rm8(uint32_t **out, const FastTemplateFields *fields,
                             target_ulong pc)
 {
     int src;
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    FastBranchLabel divide_error = { 0 };
+#endif
 
     if (ft_rex_w(fields) || fields->modrm_reg != 6) {
         return false;
@@ -1191,6 +1253,9 @@ static bool ft_emit_div_rm8(uint32_t **out, const FastTemplateFields *fields,
 
         ft_emit_branch_placeholder(out, &fixup, FT_BRANCH_BNE, la_t0,
                                    la_zero, &nonzero);
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        ft_bind_branch_label(&divide_error, *out);
+#endif
         ft_emit_raise_exception(out, pc, EXCP00_DIVZ);
         ft_bind_branch_label(&nonzero, *out);
         ft_resolve_branch_fixup(&fixup);
@@ -1199,13 +1264,19 @@ static bool ft_emit_div_rm8(uint32_t **out, const FastTemplateFields *fields,
     FT_LA_DIV_DU_EMIT(out, la_t2, la_t1, la_t0);
     FT_LA_SRLI_D_EMIT(out, la_t3, la_t2, 8);
     {
-        FastBranchLabel quotient_fits = { 0 };
         FastBranchFixup fixup;
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        /* Both failures restore the same unmodified guest state. */
+        ft_emit_branch_placeholder(out, &fixup, FT_BRANCH_BNE, la_t3,
+                                   la_zero, &divide_error);
+#else
+        FastBranchLabel quotient_fits = { 0 };
 
         ft_emit_branch_placeholder(out, &fixup, FT_BRANCH_BEQ, la_t3,
                                    la_zero, &quotient_fits);
         ft_emit_raise_exception(out, pc, EXCP00_DIVZ);
         ft_bind_branch_label(&quotient_fits, *out);
+#endif
         ft_resolve_branch_fixup(&fixup);
     }
     FT_LA_MOD_DU_EMIT(out, la_t3, la_t1, la_t0);
@@ -1233,6 +1304,12 @@ static bool ft_emit_idiv_rm8(uint32_t **out, const FastTemplateFields *fields,
     FT_LA_SLLI_D_EMIT(out, la_t0, src, 56);
     FT_LA_SRAI_D_EMIT(out, la_t0, la_t0, 56);
 #endif
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    FastBranchLabel divide_error = { 0 };
+    FastBranchFixup zero_divisor;
+    ft_emit_branch_placeholder(out, &zero_divisor, FT_BRANCH_BEQ, la_t0,
+                               la_zero, &divide_error);
+#else
     {
         FastBranchLabel nonzero = { 0 };
         FastBranchFixup fixup;
@@ -1243,6 +1320,7 @@ static bool ft_emit_idiv_rm8(uint32_t **out, const FastTemplateFields *fields,
         ft_bind_branch_label(&nonzero, *out);
         ft_resolve_branch_fixup(&fixup);
     }
+#endif
 
 #ifdef QUICKTRANS_LATU
     FT_LA_EXT_W_H_EMIT(out, la_t1, ft_gpr(rax_index));
@@ -1264,6 +1342,11 @@ static bool ft_emit_idiv_rm8(uint32_t **out, const FastTemplateFields *fields,
 
         ft_emit_branch_placeholder(out, &fixup, FT_BRANCH_BEQ, la_t3,
                                    la_t4, &quotient_fits);
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        /* Both faults report the IDIV PC before modifying AX. */
+        ft_bind_branch_label(&divide_error, *out);
+        ft_resolve_branch_fixup(&zero_divisor);
+#endif
         ft_emit_raise_exception(out, pc, EXCP00_DIVZ);
         ft_bind_branch_label(&quotient_fits, *out);
         ft_resolve_branch_fixup(&fixup);
@@ -1283,12 +1366,25 @@ static bool ft_emit_idiv_rm16(uint32_t **out, const FastTemplateFields *fields,
         return false;
     }
 
-#ifdef QUICKTRANS_LATU
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* LD.H sign-extends the memory divisor. Register and byte-wise
+     * odd RIP-relative loads still need an explicit extension. */
+    if (fields->modrm_mod == 3 ||
+        (ft_rip_relative_mem(fields) && ((pc + fields->size + fields->disp) & 1))) {
+        FT_LA_EXT_W_H_EMIT(out, la_t0, src);
+    }
+#elif defined(QUICKTRANS_LATU)
     FT_LA_EXT_W_H_EMIT(out, la_t0, src);
 #else
     FT_LA_SLLI_D_EMIT(out, la_t0, src, 48);
     FT_LA_SRAI_D_EMIT(out, la_t0, la_t0, 48);
 #endif
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    FastBranchLabel divide_error = { 0 };
+    FastBranchFixup zero_divisor;
+    ft_emit_branch_placeholder(out, &zero_divisor, FT_BRANCH_BEQ, la_t0,
+                               la_zero, &divide_error);
+#else
     {
         FastBranchLabel nonzero = { 0 };
         FastBranchFixup fixup;
@@ -1299,6 +1395,7 @@ static bool ft_emit_idiv_rm16(uint32_t **out, const FastTemplateFields *fields,
         ft_bind_branch_label(&nonzero, *out);
         ft_resolve_branch_fixup(&fixup);
     }
+#endif
 
 #ifdef QUICKTRANS_LATU
     /* SLLI.W sign-extends DX:0; inserting AX preserves that sign. */
@@ -1327,6 +1424,11 @@ static bool ft_emit_idiv_rm16(uint32_t **out, const FastTemplateFields *fields,
 
         ft_emit_branch_placeholder(out, &fixup, FT_BRANCH_BEQ, la_t3,
                                    la_t4, &quotient_fits);
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        /* Both faults report the IDIV PC before modifying AX or DX. */
+        ft_bind_branch_label(&divide_error, *out);
+        ft_resolve_branch_fixup(&zero_divisor);
+#endif
         ft_emit_raise_exception(out, pc, EXCP00_DIVZ);
         ft_bind_branch_label(&quotient_fits, *out);
         ft_resolve_branch_fixup(&fixup);
@@ -1361,6 +1463,16 @@ static bool ft_emit_idiv_rm32(uint32_t **out, const FastTemplateFields *fields,
     FT_LA_OR_EMIT(out, la_t0, src, la_zero);
     FT_LA_SLLI_D_EMIT(out, la_t0, la_t0, 32);
     FT_LA_SRAI_D_EMIT(out, la_t0, la_t0, 32);
+#endif
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    FastBranchLabel divide_error = { 0 };
+    FastBranchFixup zero_divisor;
+    /* Register divisors can share the quotient-overflow exit. Keep the
+     * existing nonzero branch layout for memory operands. */
+    if (fields->modrm_mod == 3) {
+        ft_emit_branch_placeholder(out, &zero_divisor, FT_BRANCH_BEQ, la_t0,
+                                   la_zero, &divide_error);
+    } else
 #endif
     {
         FastBranchLabel nonzero = { 0 };
@@ -1407,6 +1519,12 @@ static bool ft_emit_idiv_rm32(uint32_t **out, const FastTemplateFields *fields,
 
         ft_emit_branch_placeholder(out, &fixup, FT_BRANCH_BEQ, la_t3,
                                    la_t4, &quotient_fits);
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        if (fields->modrm_mod == 3) {
+            ft_bind_branch_label(&divide_error, *out);
+            ft_resolve_branch_fixup(&zero_divisor);
+        }
+#endif
         ft_emit_raise_exception(out, pc, EXCP00_DIVZ);
         ft_bind_branch_label(&quotient_fits, *out);
         ft_resolve_branch_fixup(&fixup);
