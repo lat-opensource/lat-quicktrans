@@ -1514,6 +1514,12 @@ static int ft_emit_pshufw_template(const FastTemplateFields *fields, Translation
     }
 
     FT_LA_VSHUF4I_H_EMIT(&out, ft_mmx(dst), src, fields->imm & 0xff);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    /* MMX writes also set bits 79:64 of the aliased x87 destination. */
+    FT_LA_ADDI_D_EMIT(&out, la_t0, la_zero, -1);
+    ft_emit_store_env(&out, la_t0, lsenv_offset_of_mmx(lsenv, dst) + 8,
+                      FT_LA_OPCODE_ST_H);
+#endif
     return (out - code);
 }
 
