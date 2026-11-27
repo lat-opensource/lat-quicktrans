@@ -759,6 +759,7 @@ typedef enum FastPatternInputs {
     FT_PATTERN_TEST_REGS,
     FT_PATTERN_SAVE_FCC,
     FT_PATTERN_FCC,
+    FT_PATTERN_CONSTANT,
     FT_PATTERN_CMP_IMM,
 #ifdef QUICKTRANS_LATU_I386
     FT_PATTERN_I386_EAX_LOAD_FIRST,
@@ -809,11 +810,12 @@ typedef struct FastTemplateFields {
     int8_t direct_bit_index_imm;
     uint8_t direct_cmp_width;
     uint8_t instptn_div_kind;
-    /* LATS uses saved CMP/TEST inputs when a consumer cannot reread GPRs. */
+    /* Data available to the emitter across adjacent instructions. */
     uint8_t pattern_inputs;
     bool instptn_skip;
-    bool direct_float_result;
     bool direct_float_xx;
+    /* A non-faulting register ALU instruction immediately replaces EFLAGS. */
+    bool omit_float_eflags;
     bool addr16;
     bool addr32;
     bool addr64;

@@ -90,6 +90,11 @@ retry_decode:
     bool debug_trace = ft_primary_trace_enabled();
     bool debug_live = ft_primary_debug_live_enabled();
     bool debug_code = ft_primary_debug_code_enabled();
+#ifdef QUICKTRANS_LATU_I386
+    const bool i386_guest = true;
+#else
+    const bool i386_guest = false;
+#endif
     bool analyze_gpr_high = false;
     bool sample_trace = ft_primary_sample_trace_enabled();
     bool stage_stats = ft_primary_stage_stats_enabled();
@@ -103,8 +108,9 @@ retry_decode:
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
     /* No stale high halves may be exposed at per-instruction observers.
-     * Restrict the new analysis to ordinary 64-bit-mode JIT TBs. */
-    analyze_gpr_high = !debug_live && (tb->flags & HF_CS64_MASK) &&
+     * Only ordinary JIT TBs in the target mode are eligible. */
+    analyze_gpr_high = !debug_live &&
+                       (tb->flags & (i386_guest ? HF_CS32_MASK : HF_CS64_MASK)) &&
                        !(tb->flags & HF_TF_MASK) &&
                        !(env->eflags & TF_MASK) &&
                        !env_cpu(env)->singlestep_enabled &&
@@ -122,7 +128,8 @@ retry_decode:
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
     defined(LATX_QUICKTRANS_RSP_SEARCH_ABI) && FT_WITH_RSP_MERGE
-    rsp_merge_enabled = analyze_gpr_high && !debug_skip && !debug_split &&
+    rsp_merge_enabled = !i386_guest && analyze_gpr_high &&
+        !debug_skip && !debug_split &&
         !(env_cpu(env)->tcg_cflags & CF_PARALLEL) &&
         !(tb_cflags(tb) & CF_PARALLEL) &&
         !(fetch_page_flags & PAGE_ANON);
@@ -396,9 +403,15 @@ decoded_block_ready:
     /* The existing decode pass records candidates; no additional TB scan. */
     rsp_merge_enabled &= (analysis_candidates & FT_ANALYZE_RSP) != 0;
 #endif
+#ifdef QUICKTRANS_LATU_I386
+    if (debug_skip || debug_split) {
+        analysis_candidates &= ~FT_ANALYZE_I386_EAX_LOAD;
+    }
+#endif
     (void)ft_analyze_tb_flags(fields_buf, meta_buf, icount,
                              analysis_candidates, analyze_gpr_high,
-                             analyze_gpr_high && !debug_skip && !debug_split);
+                             !i386_guest && analyze_gpr_high &&
+                             !debug_skip && !debug_split, tb);
     if (stage_stats) {
         int64_t now = ft_bench_now_ns();
 

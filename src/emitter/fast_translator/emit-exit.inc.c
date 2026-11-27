@@ -508,15 +508,14 @@ static FastJccDirectExitLayout ft_prepare_jcc_direct_exit(TranslationBlock *tb,
 }
 #endif
 
-#ifdef CONFIG_SOFTMMU
 #ifdef CONFIG_LATX_TU
 static bool ft_tu_direct_jcc_enabled(void);
 #endif
 
 /* Ordinary TB link slots accept native ordered branches. TU patches use
  * BEQ/BNE slots, so keep their existing integer predicate encoding. */
-static bool ft_lats_native_order(const TranslationBlock *tb,
-                                 const FastTemplateFields *f)
+static bool ft_native_order(const TranslationBlock *tb,
+                            const FastTemplateFields *f)
 {
 #ifdef CONFIG_LATX_TU
     if (tb && tb->s_data && ft_tu_direct_jcc_enabled()) return false;
@@ -526,8 +525,8 @@ static bool ft_lats_native_order(const TranslationBlock *tb,
            f->direct_branch_kind <= FT_DIRECT_BRANCH_GTU;
 }
 
-static uint32_t ft_lats_order_branch(FastDirectBranchKind kind, int lhs,
-                                     int rhs, int offset)
+static uint32_t ft_order_branch(FastDirectBranchKind kind, int lhs,
+                                int rhs, int offset)
 {
     switch (kind) {
     case FT_DIRECT_BRANCH_LT:  return FT_LA_BLT(lhs, rhs, offset);
@@ -547,7 +546,20 @@ static int ft_float_branch_fcc(FastDirectBranchKind kind)
     /* FCC2 holds unordered-or-less. FCC0 holds the other predicates. */
     return kind == FT_DIRECT_BRANCH_LTU || kind == FT_DIRECT_BRANCH_GEU ? 2 : 0;
 }
-#endif
+
+static uint32_t ft_jcc_branch(const TranslationBlock *tb,
+                              const FastTemplateFields *fields, int lhs,
+                              int rhs, bool taken_if_equal, int offset)
+{
+    if (ft_native_order(tb, fields)) {
+        return ft_order_branch(fields->direct_branch_kind, lhs, rhs, offset);
+    }
+    if (fields->direct_float_xx && lhs != la_zero) {
+        int fcc = ft_float_branch_fcc(fields->direct_branch_kind);
+        return taken_if_equal ? FT_LA_BCEQZ(fcc, offset) : FT_LA_BCNEZ(fcc, offset);
+    }
+    return taken_if_equal ? FT_LA_BEQ(lhs, rhs, offset) : FT_LA_BNE(lhs, rhs, offset);
+}
 
 static int ft_emit_jcc_exit_or_self_loop(TranslationBlock *tb, uint32_t *code,
                                          uint32_t **out, target_ulong pc,
@@ -564,11 +576,8 @@ static int ft_emit_jcc_exit_or_self_loop(TranslationBlock *tb, uint32_t *code,
         FastJccDirectExitLayout layout =
             ft_prepare_jcc_direct_exit(tb, *out);
 
-        if (taken_if_equal) {
-            FT_LA_BEQ_EMIT(out, lhs, rhs, layout.exit1);
-        } else {
-            FT_LA_BNE_EMIT(out, lhs, rhs, layout.exit1);
-        }
+        ft_emit_raw(out, ft_jcc_branch(tb, fields, lhs, rhs, taken_if_equal,
+                                       layout.exit1));
         while (*out - start < layout.exit0) {
             FT_LA_NOP_EMIT(out);
         }
@@ -592,23 +601,8 @@ static int ft_emit_jcc_exit_or_self_loop(TranslationBlock *tb, uint32_t *code,
 
     taken_branch = (*out)++;
     ft_emit_lats_direct_link_exit(tb, out, 0, next, la_a4);
-#ifdef CONFIG_SOFTMMU
-    if (ft_lats_native_order(tb, fields)) {
-        *taken_branch = ft_lats_order_branch(fields->direct_branch_kind, lhs, rhs,
-                                             *out - taken_branch);
-    } else if (fields->direct_float_xx && lhs != la_zero) {
-        int fcc = ft_float_branch_fcc(fields->direct_branch_kind);
-        int offset = *out - taken_branch;
-
-        *taken_branch = taken_if_equal ? FT_LA_BCEQZ(fcc, offset) :
-                                         FT_LA_BCNEZ(fcc, offset);
-    } else
-#endif
-    if (taken_if_equal) {
-        *taken_branch = FT_LA_BEQ(lhs, rhs, *out - taken_branch);
-    } else {
-        *taken_branch = FT_LA_BNE(lhs, rhs, *out - taken_branch);
-    }
+    *taken_branch = ft_jcc_branch(tb, fields, lhs, rhs, taken_if_equal,
+                                  *out - taken_branch);
     ft_emit_lats_direct_link_exit(tb, out, 1, target, la_a4);
     return *out - code;
 #endif
@@ -909,7 +903,7 @@ static int ft_emit_tu_indirect_dispatch_exit(TranslationBlock *tb,
 
     ft_prepare_tu_env_dispatch_exit(tb, 0);
     ft_emit_store_env(out, target_reg, lsenv_offset_of_eip(lsenv),
-                      FT_LA_OPCODE_ST_D);
+                      FT_LA_ST_TARGET);
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
     if (tb->flags & HF_INHIBIT_IRQ_MASK) {
         /* Clear after successful execution, before returning to IRQ checks. */
@@ -1177,7 +1171,7 @@ static int ft_emit_lats_indirect_lookup_exit(TranslationBlock *tb,
 
     ft_prepare_tu_env_dispatch_exit(tb, 0);
     ft_emit_store_env(out, target_reg, lsenv_offset_of_eip(lsenv),
-                      FT_LA_OPCODE_ST_D);
+                      FT_LA_ST_TARGET);
 #if defined(QUICKTRANS_LATS_SPLIT_TB_ABI) || defined(CONFIG_SOFTMMU)
     /* Move target into a1 before check_interrupt clobbers scratch_reg. */
     if (target_reg != la_a1) {

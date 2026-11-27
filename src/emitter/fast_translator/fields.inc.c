@@ -1096,11 +1096,20 @@ bool fast_template_fill_fields_from_info(const FastTemplateDesc *tmpl,
     fields->pattern_inputs = 0;
     fields->instptn_skip = false;
     fields->atomic_no_barrier = false;
-    fields->direct_float_result = false;
     fields->direct_float_xx = false;
+    fields->omit_float_eflags = false;
     fields->direct_cmp_width = 0;
+#ifdef QUICKTRANS_LATU_I386
+    fields->addr16 = info->x86.prefix[3] == 0x67;
+    fields->addr32 = true;
+#elif defined(QUICKTRANS_LATU)
+    fields->addr16 = info->x86.addr_size == 2;
+    fields->addr32 = fields->addr16 || info->x86.addr_size == 4 ||
+                     (!info->x86.addr_size && info->x86.prefix[3] == 0x67);
+#else
     fields->addr16 = info->x86.addr_size == 2;
     fields->addr32 = info->x86.addr_size == 4;
+#endif
     fields->addr64 = info->x86.addr_size == 8;
     fields->skip_flags = !flags_live;
     fields->omit_zext32 = false;

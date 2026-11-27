@@ -160,8 +160,8 @@ static void fd_ft_init_fields(FastTemplateFields *fields,
     fields->pattern_inputs = 0;
     fields->instptn_skip = false;
     fields->atomic_no_barrier = false;
-    fields->direct_float_result = false;
     fields->direct_float_xx = false;
+    fields->omit_float_eflags = false;
     fields->addr16 = s->aflag == 16;
     fields->addr32 = s->aflag == 32;
     fields->addr64 = s->aflag == 64;

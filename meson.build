@@ -372,3 +372,6 @@ test(
     files('src/emitter/fast_translator/fast-translator.c'),
   ],
 )
+
+test('quicktrans_jcc_encoding', python,
+     args: files('tests/test-jcc-encoding.py'))

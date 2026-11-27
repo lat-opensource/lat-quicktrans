@@ -10,6 +10,28 @@ static unsigned int FT_SPECIALIZED_NAME(const FastTemplateFields *fields)
     unsigned int mask = fields->alu_op == FT_ALU_SBB ? FT_ANALYZE_SBB : 0;
 
     switch (fields->kind) {
+#ifdef QUICKTRANS_LATU_I386
+    case FT_ALU_R_RM:
+        if (ft_i386_eax_mem_addsub(fields)) {
+            mask |= FT_ANALYZE_I386_EAX_LOAD;
+            break;
+        }
+        /* fall through */
+    case FT_OR_R32_RM32:
+    case FT_XOR_R32_RM32:
+        if (fields->modrm_mod != 3 && fields->alu_width == 32 &&
+            (fields->alu_op == FT_ALU_OR || fields->alu_op == FT_ALU_XOR)) {
+            mask |= FT_ANALYZE_I386_LOGIC_LOAD;
+        }
+        break;
+    case FT_BTX_RM_R:
+    case FT_BTX_RM32_IMM8:
+        if (fields->id == dt_X86_INS_BTR && fields->modrm_mod == 3 &&
+            fields->prefix2 != dt_X86_PREFIX_OPSIZE) {
+            mask |= FT_ANALYZE_I386_BTR32;
+        }
+        break;
+#endif
     case FT_SETCC_RM8:
     case FT_CMOV_R64_RM64:
     case FT_CMOV_R32_RM32:
