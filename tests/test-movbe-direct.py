@@ -11,7 +11,7 @@ header=r'''
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
-enum {FT_MOVBE_R64_M64,FT_MOVBE_R32_M32,FT_MOVBE_R16_M16,FT_MOVBE_M64_R64,FT_MOVBE_M32_R32,FT_MOVBE_M16_R16,GPR_NUM=16,la_t2=18,la_zero=31,dt_X86_PREFIX_OPSIZE=0x66};
+enum {FT_MOVBE_R64_M64,FT_MOVBE_R32_M32,FT_MOVBE_R16_M16,FT_MOVBE_M64_R64,FT_MOVBE_M32_R32,FT_MOVBE_M16_R16,GPR_NUM=16,la_t0=16,la_t2=18,la_zero=31,dt_X86_PREFIX_OPSIZE=0x66};
 typedef struct {int kind,reg,modrm_mod,prefix2;bool rex;} FastTemplateFields;
 typedef int FastTemplateKind;typedef int TranslationBlock;typedef uint64_t target_ulong;
 static uint64_t r[32],mem;
@@ -29,6 +29,8 @@ static bool load(uint32_t **o,int *s,int w){r[16]=w==64?mem:w==32?(uint64_t)(int
 static bool store(uint32_t **o,int s,int w){mem=w==64?r[s]:w==32?(uint32_t)r[s]:(uint16_t)r[s];T(o);return true;}
 #define ft_emit_load_rm64(o,f,p,s) load(o,s,64)
 #define ft_emit_load_rm32(o,f,p,s) load(o,s,32)
+static bool load32_zext(uint32_t **out, int dst){r[dst]=(uint32_t)mem; T(out); return true;}
+#define ft_emit_load_rm32_zext(o,f,p,d) load32_zext(o,d)
 #define ft_emit_load_rm16(o,f,p,s) load(o,s,16)
 #define ft_emit_store_rm64(o,f,p,s) store(o,s,64)
 #define ft_emit_store_rm32(o,f,p,s,z) store(o,s,32)
@@ -44,9 +46,7 @@ int main(void){uint64_t state=0x70123456789abcdeULL;unsigned cases=0;
   int n=ft_emit_movbe_template(&f,0,0,code);uint64_t result=0;
   for(int i=0;i<w/8;i++)result|=((value>>(i*8))&255)<<(w-8-i*8);
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
-  /* The store consumes the low reversed bits directly. A 32-bit load
-   * also clears the high word of the guest register. */
-  assert(n==(isstore || w==64 ? 2 : 3));
+  assert(n==(isstore ? 2 : w==16 ? 3 : 2));
 #else
   assert(n==(isstore?(w==64?2:3):(w==64?(EXPECT_LOCAL?2:3):w==32?(EXPECT_LOCAL?3:4):4)));
 #endif

@@ -30,6 +30,11 @@ static uint32_t add(int op,int d,int s,int t,int h,int l){ins[n]=(Ins){op,d,s,t,
 #define FT_LA_X86MTFLAG_EMIT(o,s,m) E(o,12,0,s,0,m,0)
 #define FT_LA_SRLI_D_EMIT(o,d,s,k) E(o,13,d,s,0,k,0)
 #define FT_LA_SLLI_D_EMIT(o,d,s,k) E(o,14,d,s,0,k,0)
+#define FT_LA_MASKEQZ_EMIT(o,d,s,t) E(o,16,d,s,t,0,0)
+#define FT_LA_MASKNEZ_EMIT(o,d,s,t) E(o,17,d,s,t,0,0)
+enum {FT_LA_OPCODE_X86AND_W=18,FT_LA_OPCODE_X86AND_D=19};
+static uint32_t ft_gpr2(int op,int s,int t){return add(op,0,s,t,0,0);}
+static void ft_emit_raw(uint32_t **out,uint32_t op){*(*out)++=op;}
 #define ft_gpr(d) (d)
 #define ft_rex_w(f) ((f)->rex)
 static bool load(uint32_t **o,const FastTemplateFields*f,int*s,int w){if((f->modrm>>6)==3)*s=f->src;else{E(o,15,la_t0,0,0,w,0);*s=la_t0;}return true;}
@@ -45,7 +50,16 @@ case 8:r[x.d]=(uint64_t)(int64_t)(int32_t)(r[x.s]-r[x.t]);break;
 case 9:if(r[x.s]==r[x.t])ip+=x.h-1;break;case 10:if(r[x.s]!=r[x.t])ip+=x.h-1;break;
 case 11:r[x.d]=r[x.s]|x.h;break;case 12:flags=(flags&~(uint64_t)x.h)|(r[x.s]&x.h);break;
 case 13:r[x.d]=r[x.s]>>x.h;break;case 14:r[x.d]=r[x.s]<<x.h;break;
-case 15:r[x.d]=x.h==64?mem:(uint64_t)(int64_t)(int32_t)mem;break;default:assert(0);}}}
+case 15:r[x.d]=x.h==64?mem:(uint64_t)(int64_t)(int32_t)mem;break;
+case 16:r[x.d]=r[x.t]?r[x.s]:0;break;
+case 17:r[x.d]=r[x.t]?0:r[x.s];break;
+case FT_LA_OPCODE_X86AND_W:case FT_LA_OPCODE_X86AND_D:{
+ uint64_t value=r[x.s]&r[x.t];unsigned width=x.op==FT_LA_OPCODE_X86AND_W?32:64;
+ if(width==32)value=(uint32_t)value;
+ flags=(value?0:64)|((value>>(width-1))<<7);
+ break;
+}
+default:assert(0);}}}
 int main(void){unsigned cases=0;uint64_t seed=0x1234abcdefULL;
 for(int w=32;w<=64;w+=32)for(int ext=1;ext<=3;ext++)for(int memory=0;memory<2;memory++)for(int alias=0;alias<2;alias++)for(int dead=0;dead<2;dead++)for(int dst=0;dst<=8;dst+=8)for(int j=0;j<80;j++){
 seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;uint64_t v=j==0?0:j==1?UINT64_MAX:j<66?1ULL<<(j-2):j==66?0xdeadbeef00000000ULL:seed;
@@ -54,6 +68,9 @@ FastTemplateFields f={.kind=w==64?FT_BLS_R64_RM:FT_BLS_R32_RM,.reg=dst,.src=sr,.
 uint32_t c[64];n=0;int count=ft_emit_bls_template(&f,0,0,c);assert(count>0);
 int want_count=memory+(w==32?2:(!memory&&alias))+(ext==3?3:2)+(!dead?(ext==2?7:10):0);
 if(ext==3)want_count--;
+#ifdef QUICKTRANS_LATU
+if(!dead && ext!=2)want_count-=6;
+#endif
 if(EXPECT_OPT && dead && (w==32||(!memory&&alias)))want_count--;
 assert(count==want_count);uint64_t src=w==32?(uint32_t)v:v;uint64_t z=ext==1?src&(src-1):ext==2?src^(src-1):src&(-src);if(w==32)z=(uint32_t)z;run(c,count);assert(r[dst]==z);
 uint64_t want=(ext==3?(src!=0):(src==0))|((ext!=2&&z==0)?64:0)|(((z>>(w-1))&1)<<7);assert(dead?flags==0x8d5:(flags&0x8c1)==want);cases++;}

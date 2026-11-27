@@ -166,6 +166,14 @@ static bool ft_emit_alu_modrm_reg_value(uint32_t **out,
         if (reg >= GPR_NUM) {
             return false;
         }
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        /* Both CMP operand orders load the r/m operand before ModRM.reg. */
+        if (fields->alu_op == FT_ALU_CMP && fields->modrm_mod == 3 &&
+            fields->modrm_rm == fields->modrm_reg) {
+            *value = la_t0;
+            return true;
+        }
+#endif
         FT_LA_SRLI_D_EMIT(out, scratch, ft_gpr(reg), 8);
         *value = scratch;
         return true;
@@ -249,6 +257,14 @@ static bool ft_emit_alu_imm(uint32_t **out, const FastTemplateFields *fields,
         *imm_reg = la_t1;
         return true;
     case 16:
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU_I386)
+        /* X86SUB.H only observes the low 16 bits of the comparison input. */
+        if (fields->alu_op == FT_ALU_CMP && (uint16_t)fields->imm >= 0xf800) {
+            FT_LA_ADDI_W_EMIT(out, la_t1, la_zero, (int16_t)fields->imm);
+            *imm_reg = la_t1;
+            return true;
+        }
+#endif
         if (!ft_emit_li32(out, la_t1, (uint32_t)(uint16_t)fields->imm)) {
             return false;
         }
@@ -352,6 +368,44 @@ static bool ft_emit_alu_data(uint32_t **out, const FastTemplateFields *fields,
     return true;
 }
 
+#ifdef QUICKTRANS_LATU_I386
+static inline bool ft_i386_eax_mem_addsub(const FastTemplateFields *fields)
+{
+    return fields->alu_width == 32 &&
+           (fields->alu_op == FT_ALU_ADD || fields->alu_op == FT_ALU_SUB) &&
+           fields->modrm_reg == rax_index &&
+           fields->addr32 && !fields->addr16 && fields->segment < 0 &&
+           fields->modrm_mod == 0 && fields->modrm_rm != rax_index &&
+           fields->modrm_rm != 4 && fields->modrm_rm != 5 &&
+           !fields->disp && !fields->prefix0 && !fields->prefix2 &&
+           !fields->instptn_skip && !fields->pattern_inputs;
+}
+
+/* Each instruction loads its source and commits zero-extended EAX. Use
+ * t1 for the unchanged flat address and t2 for the low-word accumulator. */
+static bool ft_emit_i386_eax_mem_addsub(uint32_t **out,
+                                      const FastTemplateFields *fields)
+{
+    int dst = ft_gpr(rax_index);
+    int lhs = la_t2;
+
+    if (fields->pattern_inputs == FT_PATTERN_I386_EAX_LOAD_FIRST) {
+        int base = ft_modrm_rm_index(fields);
+
+        lhs = dst;
+        FT_LA_BSTRPICK_D_EMIT(out, la_t1, ft_gpr(base), 31, 0);
+    }
+    FT_LA_LD_W_EMIT(out, la_t0, la_t1, 0);
+    if (!ft_emit_alu_flag(out, fields, fields->alu_op, 32, lhs, la_t0)) {
+        return false;
+    }
+    ft_emit_raw(out, ft_gpr3(ft_alu_data_op(fields->alu_op, 64),
+                             la_t2, lhs, la_t0));
+    FT_LA_BSTRPICK_D_EMIT(out, dst, la_t2, 31, 0);
+    return true;
+}
+#endif
+
 static uint32_t ft_locked_alu_opcode(FastAluOp op, int width)
 {
     if (op == FT_ALU_ADD || op == FT_ALU_ADC || op == FT_ALU_SUB ||
@@ -378,6 +432,49 @@ static uint32_t ft_locked_alu_opcode(FastAluOp op, int width)
         return 0;
     }
 }
+
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(__linux__) && defined(__loongarch__)
+#include <asm/hwcap.h>
+#include "elf.h"
+#endif
+
+static bool ft_can_store_private_lock_width(unsigned width)
+{
+    if (width == 8) {
+        return true;
+    }
+#if defined(HWCAP_LOONGARCH_UAL)
+    /* The guest address can be odd. Keep the atomic path without host UAL. */
+    return (qemu_getauxval(AT_HWCAP) & HWCAP_LOONGARCH_UAL) != 0;
+#else
+    return false;
+#endif
+}
+
+/* Keep this emitter out of the common LOCK translation path. */
+static __attribute__((noinline)) bool
+ft_emit_locked_small_logic_zero(uint32_t **out,
+                                const FastTemplateFields *fields, int addr)
+{
+    uint32_t atomic_op;
+    int old = addr == la_t0 ? la_t3 : la_t0;
+
+    /* Preserve the original read and perform a same-width atomic write. */
+    if (fields->alu_width == 8) {
+        FT_LA_LD_BU_EMIT(out, old, addr, 0);
+        atomic_op = fields->alu_op == FT_ALU_AND ? FT_LA_OPCODE_AMSWAP_DB_B :
+                                                   FT_LA_OPCODE_AMADD_DB_B;
+    } else {
+        FT_LA_LD_HU_EMIT(out, old, addr, 0);
+        atomic_op = fields->alu_op == FT_ALU_AND ? FT_LA_OPCODE_AMSWAP_DB_H :
+                                                   FT_LA_OPCODE_AMADD_DB_H;
+    }
+    ft_emit_atomic_op(out, fields, atomic_op, old, la_zero, addr);
+    return ft_emit_alu_flag(out, fields, fields->alu_op,
+                            fields->alu_width, old, la_zero);
+}
+#endif
 
 static bool ft_emit_locked_alu(uint32_t **out,
                                const FastTemplateFields *fields,
@@ -406,6 +503,10 @@ static bool ft_emit_locked_alu(uint32_t **out,
                                          la_t1, &rhs)) {
             return false;
         }
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    } else if (small_logic && fields->imm == 0) {
+        return ft_emit_locked_small_logic_zero(out, fields, addr);
+#endif
     } else if (!ft_emit_alu_imm(out, fields, fields->alu_width, &rhs)) {
         return false;
     }
@@ -482,6 +583,21 @@ static bool ft_emit_locked_alu(uint32_t **out,
         }
         ft_bind_branch_label(&retry, *out);
         ft_emit_raw(out, ft_gpr3(data_op, desired, old, rhs));
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        /* Mapping shared memory or starting a thread invalidates this TB.
+         * Commit the flags after the memory store. */
+        if (fields->atomic_no_barrier && fields->alu_op == FT_ALU_AND &&
+            fields->alu_form == FT_ALU_FORM_RM_R &&
+            ft_can_store_private_lock_width(fields->alu_width)) {
+            if (fields->alu_width == 8) {
+                FT_LA_ST_B_EMIT(out, desired, addr, 0);
+            } else {
+                FT_LA_ST_H_EMIT(out, desired, addr, 0);
+            }
+            return ft_emit_alu_flag(out, fields, fields->alu_op,
+                                    fields->alu_width, old, rhs);
+        }
+#endif
         FT_LA_OR_EMIT(out, expected, old, la_zero);
         ft_emit_atomic_op(out, fields,
                               fields->alu_width == 8 ? FT_LA_OPCODE_AMCAS_DB_B : FT_LA_OPCODE_AMCAS_DB_H,
@@ -552,6 +668,9 @@ static bool ft_emit_and_imm_reg(uint32_t **out,
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
          && width != 16
 #endif
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+         && width != 8
+#endif
         )) {
         return false;
     }
@@ -566,12 +685,75 @@ static bool ft_emit_and_imm_reg(uint32_t **out,
     if (dst >= GPR_NUM) {
         return false;
     }
+#ifdef QUICKTRANS_LATU_I386
+    /* A low-byte AND can clear an end of the byte in place. */
+    if (width == 8) {
+        unsigned mask8 = (uint8_t)fields->imm;
+        unsigned clear = mask8 ^ 0xff;
+
+        if (dst >= 4 || !clear) {
+            return false;
+        }
+        if ((mask8 & (mask8 + 1)) == 0) {
+            FT_LA_BSTRINS_D_EMIT(out, ft_gpr(dst), la_zero, 7,
+                                __builtin_ctz(clear));
+            return true;
+        }
+        if ((clear & (clear + 1)) == 0) {
+            FT_LA_BSTRINS_D_EMIT(out, ft_gpr(dst), la_zero,
+                                __builtin_ctz(mask8) - 1, 0);
+            return true;
+        }
+        FT_LA_ANDI_EMIT(out, la_t2, ft_gpr(dst), mask8);
+        FT_LA_BSTRINS_D_EMIT(out, ft_gpr(dst), la_t2, 7, 0);
+        return true;
+    }
+#endif
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU_I386)
+    if (width == 8) {
+        unsigned int mask8 = (uint8_t)fields->imm;
+        unsigned int clear = mask8 ^ UINT8_MAX;
+
+        if (!mask8) {
+            if (dst >= 4) {
+                return false;
+            }
+            FT_LA_BSTRINS_D_EMIT(out, ft_gpr(dst), la_zero, 7, 0);
+            return true;
+        }
+        if (!clear || (fields->alu_form == FT_ALU_FORM_RM_IMM &&
+                       ft_modrm_rm_is_high8(fields))) {
+            return false;
+        }
+
+        /* A run of low one bits determines either end, as in the old path. */
+        bool clear_low = mask8 & 0x80;
+        unsigned int run = clear_low ? clear : mask8;
+
+        if ((run & (run + 1)) != 0) {
+            return false;
+        }
+
+        int pos = __builtin_ctz(run + 1);
+        FT_LA_BSTRINS_D_EMIT(out, ft_gpr(dst), la_zero,
+                            clear_low ? pos - 1 : 7, clear_low ? 0 : pos);
+        return true;
+    }
+#endif
     dst = ft_gpr(dst);
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
     if (width == 16) {
         mask = (uint16_t)fields->imm;
         if (mask == 0xffff) {
+#ifndef QUICKTRANS_LATU_I386
+            /* The result is already in the low word. Let the ordinary
+             * emitter retain a cacheable no-op for this guest PC. */
+            return fields->kind == FT_GRP1_RM16_IMM8 && fields->prefix0 == 0 &&
+                   fields->segment < 0 && !fields->instptn_skip &&
+                   fields->pattern_inputs == FT_PATTERN_NONE;
+#else
             return false;
+#endif
         }
         if ((mask & (mask + 1)) == 0) {
             FT_LA_BSTRINS_D_EMIT(out, dst, la_zero, 15,
@@ -596,6 +778,16 @@ static bool ft_emit_and_imm_reg(uint32_t **out,
         return false;
     }
     if ((mask & (mask + 1)) == 0) {
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+        /* A 32-bit write clears the high half unless the existing analysis
+         * proves that the high half will not be observed. */
+        if (mask == UINT32_MAX && fields->kind == FT_GRP1_RM32_IMM8 &&
+            fields->prefix0 == 0 && fields->segment < 0 &&
+            !fields->instptn_skip && fields->pattern_inputs == FT_PATTERN_NONE &&
+            ft_omit_gpr_zext32(fields)) {
+            return true;
+        }
+#endif
         FT_LA_BSTRPICK_D_EMIT(out, dst, dst,
                              63 - __builtin_clzll(mask), 0);
         return true;
@@ -638,6 +830,18 @@ static bool ft_emit_logic_imm_reg(uint32_t **out,
 #endif
         ) ||
         imm > 0xfff) {
+#ifdef QUICKTRANS_LATU_I386
+        if (fields->skip_flags && width == 32 && imm == UINT32_MAX &&
+            fields->alu_op == FT_ALU_OR && fields->alu_form == FT_ALU_FORM_RM_IMM &&
+            fields->modrm_mod == 3 && ft_omit_gpr_zext32(fields)) {
+            int reg = ft_modrm_rm_index(fields);
+
+            if (reg < GPR_NUM) {
+                FT_LA_ADDI_D_EMIT(out, ft_gpr(reg), la_zero, -1);
+                return true;
+            }
+        }
+#endif
         return false;
     }
     if (fields->alu_form == FT_ALU_FORM_ACC_IMM) {
@@ -652,6 +856,12 @@ static bool ft_emit_logic_imm_reg(uint32_t **out,
         return false;
     }
     dst = ft_gpr(dst);
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    if (width == 32 && imm == 0) {
+        FT_LA_BSTRPICK_D_EMIT(out, dst, dst, 31, 0);
+        return true;
+    }
+#endif
     if (fields->alu_op == FT_ALU_OR) {
         FT_LA_ORI_EMIT(out, dst, dst, imm);
     } else {
@@ -705,6 +915,10 @@ static bool ft_emit_addsub_imm_reg(uint32_t **out,
     if (width == 16) {
         FT_LA_ADDI_W_EMIT(out, la_t2, dst, addend);
         FT_LA_BSTRINS_D_EMIT(out, dst, la_t2, 15, 0);
+        return true;
+    }
+    if (width == 32 && addend == 0) {
+        FT_LA_BSTRPICK_D_EMIT(out, dst, dst, 31, 0);
         return true;
     }
 #endif
@@ -880,6 +1094,29 @@ static bool ft_emit_alu_template(uint32_t **out,
         return true;
 
     case FT_ALU_FORM_R_RM:
+#ifdef QUICKTRANS_LATU_I386
+        if (fields->pattern_inputs == FT_PATTERN_I386_EAX_LOAD_FIRST ||
+            fields->pattern_inputs == FT_PATTERN_I386_EAX_LOAD_NEXT) {
+            return ft_emit_i386_eax_mem_addsub(out, fields);
+        }
+#endif
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        if ((op == FT_ALU_AND
+#ifdef QUICKTRANS_LATU_I386
+             || ((op == FT_ALU_OR || op == FT_ALU_XOR) &&
+                 ft_omit_gpr_zext32(fields))
+#endif
+             ) && width == 32 && fields->modrm_mod != 3) {
+            /* AND clears high bits. OR and XOR preserve a zero high half
+             * after a preceding 32-bit logical load wrote this register. */
+            if (ft_rex_w(fields) ||
+                !ft_emit_load_rm32_zext(out, fields, pc, la_t0) ||
+                !ft_emit_alu_modrm_reg_value(out, fields, width, la_t1, &lhs)) {
+                return false;
+            }
+            return ft_emit_alu_data(out, fields, op, width, lhs, lhs, la_t0);
+        }
+#endif
         if (!ft_emit_alu_load_rm(out, fields, pc, width, &rhs) ||
             !ft_emit_alu_modrm_reg_value(out, fields, width, la_t1, &lhs)) {
             return false;
@@ -897,33 +1134,87 @@ static bool ft_emit_alu_template(uint32_t **out,
         return true;
 
     case FT_ALU_FORM_RM_IMM:
+#ifdef QUICKTRANS_LATU_I386
+        if (width == 16 && fields->modrm_mod != 3 &&
+            (op == FT_ALU_OR || op == FT_ALU_XOR)) {
+            uint16_t imm = fields->imm;
+            int addr, data, offset;
+
+            if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
+                return false;
+            }
+            offset = ft_mem_access_offset(fields, addr);
+            data = addr == la_t0 ? la_t1 : la_t0;
+            FT_LA_LD_H_EMIT(out, data, addr, offset);
+            if (imm > 0xfff) {
+                int mask = ft_scratch_avoid3(addr, data, -1);
+                if (!ft_emit_li32(out, mask, imm)) {
+                    return false;
+                }
+                ft_emit_raw(out, ft_gpr3(ft_alu_data_op(op, width),
+                                          data, data, mask));
+            } else if (imm) {
+                ft_emit_raw(out, ft_gpr3_imm12(op == FT_ALU_OR ?
+                              FT_LA_OPCODE_ORI : FT_LA_OPCODE_XORI,
+                              data, data, imm));
+            }
+            FT_LA_ST_H_EMIT(out, data, addr, offset);
+            /* A write fault must leave the original flags visible. */
+            return ft_emit_alu_flag(out, fields, op, width, data, la_zero);
+        }
+        if (op == FT_ALU_AND && width == 32 && fields->modrm_mod != 3 &&
+            (uint32_t)fields->imm == UINT32_MAX) {
+            int addr;
+            int data;
+            int offset;
+
+            if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
+                return false;
+            }
+            offset = ft_mem_access_offset(fields, addr);
+            data = addr == la_t0 ? la_t1 : la_t0;
+            FT_LA_LD_WU_EMIT(out, data, addr, offset);
+            /* An identity AND still writes memory. Commit flags afterwards. */
+            FT_LA_ST_W_EMIT(out, data, addr, offset);
+            return ft_emit_alu_flag(out, fields, op, width, data, data);
+        }
+#endif
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
-        if (fields->skip_flags && fields->modrm_mod != 3) {
-            int64_t addend = op == FT_ALU_SUB ? -(int64_t)fields->imm :
-                                               (int64_t)fields->imm;
-            uint64_t imm = width == 64 ? (uint64_t)fields->imm :
-                           width == 32 ? (uint32_t)fields->imm :
-                           width == 16 ? (uint16_t)fields->imm :
-                                         (uint8_t)fields->imm;
-            bool addsub = (op == FT_ALU_ADD || op == FT_ALU_SUB) &&
-                          ft_fits_simm12(addend);
-            bool logic = (op == FT_ALU_AND || op == FT_ALU_OR ||
-                          op == FT_ALU_XOR) && imm <= 0xfff;
-            if (addsub || logic) {
+        if (fields->modrm_mod != 3) {
+#ifndef QUICKTRANS_LATU_I386
+            if (op == FT_ALU_AND &&
+                ((width == 32 && (uint32_t)fields->imm == UINT32_MAX) ||
+                 (width == 16 && (uint16_t)fields->imm == UINT16_MAX)) &&
+                !ft_rip_relative_mem(fields)) {
+                int addr;
+                int data;
+                int offset;
+
+                if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
+                    return false;
+                }
+                offset = ft_mem_access_offset(fields, addr);
+                data = addr == la_t0 ? la_t1 : la_t0;
+                /* Keep the store even when the value is unchanged. */
+                if (width == 16) {
+                    FT_LA_LD_HU_EMIT(out, data, addr, offset);
+                    FT_LA_ST_H_EMIT(out, data, addr, offset);
+                } else {
+                    FT_LA_LD_WU_EMIT(out, data, addr, offset);
+                    FT_LA_ST_W_EMIT(out, data, addr, offset);
+                }
+                /* Commit flags only after the store succeeds. */
+                return ft_emit_alu_flag(out, fields, op, width, data, data);
+            }
+#endif
+            int64_t imm;
+            uint32_t imm_op = ft_alu_mem_imm_opcode(fields, &imm);
+
+            if (imm_op) {
                 if (!ft_emit_alu_load_rm(out, fields, pc, width, &lhs)) {
                     return false;
                 }
-                if (addsub) {
-                    ft_emit_raw(out, ft_gpr3_imm12(width == 64 ?
-                        FT_LA_OPCODE_ADDI_D : FT_LA_OPCODE_ADDI_W,
-                        la_t2, lhs, addend));
-                } else if (op == FT_ALU_AND) {
-                    FT_LA_ANDI_EMIT(out, la_t2, lhs, imm);
-                } else if (op == FT_ALU_OR) {
-                    FT_LA_ORI_EMIT(out, la_t2, lhs, imm);
-                } else {
-                    FT_LA_XORI_EMIT(out, la_t2, lhs, imm);
-                }
+                ft_emit_raw(out, ft_gpr3_imm12(imm_op, la_t2, lhs, imm));
                 return ft_emit_alu_store_rm(out, fields, pc, width, la_t2);
             }
         }

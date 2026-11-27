@@ -760,6 +760,10 @@ typedef enum FastPatternInputs {
     FT_PATTERN_SAVE_FCC,
     FT_PATTERN_FCC,
     FT_PATTERN_CMP_IMM,
+#ifdef QUICKTRANS_LATU_I386
+    FT_PATTERN_I386_EAX_LOAD_FIRST,
+    FT_PATTERN_I386_EAX_LOAD_NEXT,
+#endif
 } FastPatternInputs;
 
 typedef enum FastInstptnDivKind {
