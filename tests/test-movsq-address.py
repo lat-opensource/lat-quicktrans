@@ -8,11 +8,17 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 src = (root / 'src/emitter/fast_translator/emit-string.inc.c').read_text()
 addr = src[src.index('static bool ft_emit_string_addr_scratch('):src.index('static void ft_emit_string_load_bytes(')]
+core = (root / "src/emitter/fast_translator/emit-core.inc.c").read_text()
+width = core[core.index("#ifdef QUICKTRANS_LATU_I386"):core.index("static inline uint32_t ft_gpr3(")]
+segment_sum = core[core.index("static inline void ft_emit_segment_sum("):core.index("static inline int ft_gpr(")]
 a = src.index('static bool ft_emit_string_body(')
 b = src.index('    int src_addr =', a)
 body = src[a:b] + '    return false;\n}\n'
 header = r"""
 #include <assert.h>
+#ifndef REP_INDICES
+#define REP_INDICES 0
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -41,7 +47,8 @@ static void ft_emit_load_env(uint32_t **out,int dst,int offset,int op) {
 main = r"""
 int main(void) {
  unsigned n=0;
- for(int mode=0;mode<2;mode++)for(int a32=0;a32<2;a32++)for(int seg=-1;seg<6;seg++)for(int nulltb=0;nulltb<2;nulltb++)for(int high=0;high<2;high++) {
+ for(int mode=0;mode<2;mode++)for(int a32=0;a32<2;a32++)for(int seg=-1;seg<6;seg++)for(int nulltb=0;nulltb<2;nulltb++)for(int high=0;high<2;high++)for(int normalized=0;normalized<2;normalized++) {
+  if (normalized && !(REP_INDICES && mode && a32 && !nulltb && !high)) continue;
   uint32_t code[32],*out=code;unsigned char expected[sizeof(mem)];
   for(unsigned i=0;i<sizeof(mem);i++)mem[i]=(unsigned char)(i*13+(i>>8));
   memcpy(expected,mem,sizeof(mem));memset(r,0,sizeof(r));
@@ -51,11 +58,11 @@ int main(void) {
   FastTemplateFields f={.id=dt_X86_INS_MOVSQ,.segment=seg,.addr32=a32};
   TranslationBlock tb={.flags=mode?HF_CS64_MASK:0};
   bool longmode=mode&&!nulltb;
-  bool flat=longmode&&!a32;
+  bool flat=longmode&&(!a32||normalized);
   unsigned source=128+((seg<0||(longmode&&seg!=fs_index&&seg!=gs_index))?0:env.segs[seg].base);
   unsigned dest=2048+(longmode?0:env.segs[es_index].base);
   uint64_t value;memcpy(&value,expected+source,8);memcpy(expected+dest,&value,8);
-  bool ok=ft_emit_string_body(&out,&f,8,nulltb?NULL:&tb);
+  bool ok=ft_emit_string_body(&out,&f,8,nulltb?NULL:&tb,normalized,false);
 #if EXPECT_DIRECT
   assert(ok);assert(memcmp(mem,expected,sizeof(mem))==0);
   if(flat&&seg!=fs_index&&seg!=gs_index)assert(out-code==2);
@@ -69,9 +76,10 @@ int main(void) {
 """
 with tempfile.TemporaryDirectory() as d:
     c = Path(d) / 'test.c'
-    c.write_text(header + addr + body + main)
+    c.write_text(header + width + segment_sum + addr + body + main)
     for label, flags in [('lats',['-DCONFIG_SOFTMMU=1','-DEXPECT_DIRECT=1']),
                          ('latu',['-DCONFIG_SOFTMMU=1','-DQUICKTRANS_LATU=1','-DEXPECT_DIRECT=1']),
+                         ('latu-user',['-DQUICKTRANS_LATU=1','-DREP_INDICES=1','-DEXPECT_DIRECT=1']),
                          ('user',['-DEXPECT_DIRECT=0'])]:
         binary = Path(d) / label
         # Keep UB checks without requiring the shared libubsan runtime.

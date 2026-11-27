@@ -96,15 +96,15 @@ static bool ft_emit_string_addr_scratch(uint32_t **out, int dst, int base,
         if (!ft_fits_simm12(seg_base_offset)) {
             return false;
         }
-        ft_emit_load_env(out, dst, seg_base_offset, FT_LA_OPCODE_LD_D);
+        ft_emit_load_env(out, dst, seg_base_offset, FT_LA_LD_TARGET);
 #ifdef QUICKTRANS_LATU
         if (addr32) {
             FT_LA_BSTRPICK_D_EMIT(out, scratch, base, 31, 0);
-            FT_LA_ADD_D_EMIT(out, dst, dst, scratch);
+            ft_emit_segment_sum(out, dst, dst, scratch);
             return true;
         }
 #endif
-        FT_LA_ADD_D_EMIT(out, dst, dst, base);
+        ft_emit_segment_sum(out, dst, dst, base);
         return true;
     }
 
@@ -123,6 +123,32 @@ static bool ft_emit_string_addr(uint32_t **out, int dst, int base, int seg,
 {
     return ft_emit_string_addr_scratch(out, dst, base, seg, addr32, la_t2);
 }
+
+/* The 16-bit override takes the low guest offset before adding the segment. */
+#ifdef QUICKTRANS_LATU_I386
+static inline bool ft_emit_string_operand_addr(uint32_t **out, int dst, int base,
+                                              int seg, const FastTemplateFields *fields,
+                                              int scratch)
+{
+    if (fields->addr16) {
+        int segment = seg < 0 ? ds_index : seg;
+
+        ft_emit_load_env(out, dst, offsetof(CPUX86State, segs[segment].base),
+                         FT_LA_LD_TARGET);
+        FT_LA_BSTRPICK_D_EMIT(out, scratch, base, 15, 0);
+        ft_emit_segment_sum(out, dst, dst, scratch);
+        return true;
+    }
+    return ft_emit_string_addr_scratch(out, dst, base, seg, fields->addr32,
+                                       scratch);
+}
+
+#define FT_STRING_COUNT(fields) ((fields)->addr16 ? la_t1 : ft_gpr(rcx_index))
+#else
+#define ft_emit_string_operand_addr(out, dst, base, seg, fields, scratch) \
+    ft_emit_string_addr_scratch(out, dst, base, seg, (fields)->addr32, scratch)
+#define FT_STRING_COUNT(fields) ft_gpr(rcx_index)
+#endif
 
 static void ft_emit_string_load_bytes(uint32_t **out, int dst, int addr,
                                       int bytes)
@@ -247,6 +273,19 @@ static void ft_emit_string_adjust(uint32_t **out,
                                   const FastTemplateFields *fields,
                                   bool adjust_rsi, bool adjust_rdi)
 {
+#ifdef QUICKTRANS_LATU_I386
+    if (fields->addr16) {
+        if (adjust_rsi) {
+            FT_LA_SUB_D_EMIT(out, la_t1, ft_gpr(rsi_index), la_t2);
+            FT_LA_BSTRINS_D_EMIT(out, ft_gpr(rsi_index), la_t1, 15, 0);
+        }
+        if (adjust_rdi) {
+            FT_LA_SUB_D_EMIT(out, la_t1, ft_gpr(rdi_index), la_t2);
+            FT_LA_BSTRINS_D_EMIT(out, ft_gpr(rdi_index), la_t1, 15, 0);
+        }
+        return;
+    }
+#endif
     if (adjust_rsi) {
         FT_LA_SUB_D_EMIT(out, ft_gpr(rsi_index), ft_gpr(rsi_index), la_t2);
         if (fields->addr32) {
@@ -265,7 +304,8 @@ static void ft_emit_string_adjust(uint32_t **out,
 
 static bool ft_emit_string_body(uint32_t **out,
                                 const FastTemplateFields *fields,
-                                int bytes, TranslationBlock *tb)
+                                int bytes, TranslationBlock *tb, bool normalized_indices,
+                                bool defer_cmp_flags)
 {
     int id = fields->id;
 #ifdef QUICKTRANS_LATU
@@ -277,19 +317,21 @@ static bool ft_emit_string_body(uint32_t **out,
 #endif
 
     (void)tb;
+    (void)normalized_indices;
+    (void)defer_cmp_flags;
 #if defined(CONFIG_SOFTMMU) || defined(QUICKTRANS_LATU)
     /* Match legacy MOVSQ access width, loading the complete source before
      * storing so overlapping operands retain MOVSQ semantics.  Non-LATU
      * user-mode mixed-page handling remains on its existing path. */
     if (id == dt_X86_INS_MOVSQ) {
         bool long_mode = tb && (tb->flags & HF_CS64_MASK);
-        bool flat64 = long_mode && !fields->addr32;
+        bool flat64 = long_mode && (!fields->addr32 || normalized_indices);
         int src = la_t3;
         int dst = la_t4;
 
         /* Long mode ignores DS/ES/SS/CS bases.  FS/GS still contribute
          * their base after the address-size truncation. */
-        if (long_mode && fields->addr32) {
+        if (long_mode && !flat64) {
             if (fields->segment == fs_index || fields->segment == gs_index) {
                 int offset = offsetof(CPUX86State,
                                       segs[fields->segment].base);
@@ -297,9 +339,9 @@ static bool ft_emit_string_body(uint32_t **out,
                     return false;
                 }
                 /* The env load may use src as scratch in the LATU ABI. */
-                ft_emit_load_env(out, dst, offset, FT_LA_OPCODE_LD_D);
+                ft_emit_load_env(out, dst, offset, FT_LA_LD_TARGET);
                 FT_LA_BSTRPICK_D_EMIT(out, src, ft_gpr(rsi_index), 31, 0);
-                FT_LA_ADD_D_EMIT(out, src, src, dst);
+                ft_emit_segment_sum(out, src, src, dst);
             } else {
                 FT_LA_BSTRPICK_D_EMIT(out, src, ft_gpr(rsi_index), 31, 0);
             }
@@ -311,16 +353,16 @@ static bool ft_emit_string_body(uint32_t **out,
         if (flat64 && fields->segment != fs_index &&
             fields->segment != gs_index) {
             src = ft_gpr(rsi_index);
-        } else if (!ft_emit_string_addr_scratch(out, src, ft_gpr(rsi_index),
-                                               fields->segment, fields->addr32,
+        } else if (!ft_emit_string_operand_addr(out, src, ft_gpr(rsi_index),
+                                               fields->segment, fields,
                                                addr_scratch)) {
             return false;
         }
         FT_LA_LD_D_EMIT(out, la_t0, src, 0);
         if (flat64) {
             dst = ft_gpr(rdi_index);
-        } else if (!ft_emit_string_addr_scratch(out, dst, ft_gpr(rdi_index),
-                                               es_index, fields->addr32,
+        } else if (!ft_emit_string_operand_addr(out, dst, ft_gpr(rdi_index),
+                                               es_index, fields,
                                                addr_scratch)) {
             return false;
         }
@@ -331,12 +373,25 @@ static bool ft_emit_string_body(uint32_t **out,
 
     int src_addr = la_t3;
     int dst_addr = la_t4;
+    int src_seg = fields->segment;
+    int dst_seg = es_index;
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+    bool flat_compare = defer_cmp_flags &&
+                        src_seg != fs_index && src_seg != gs_index;
+    if (flat_compare) {
+        /* Form a temporary 32-bit offset. Only successful operands may
+         * change the guest indices. Long mode ignores DS and ES bases. */
+        src_seg = -1;
+        dst_seg = -1;
+    }
+#endif
 #if defined(CONFIG_SOFTMMU) || defined(QUICKTRANS_LATU)
     bool direct_addr =
 #ifndef QUICKTRANS_LATU
                        ft_string_wide_access(id) &&
 #endif
-                       tb && (tb->flags & HF_CS64_MASK) && !fields->addr32;
+                       tb && (tb->flags & HF_CS64_MASK) &&
+                       (!fields->addr32 || normalized_indices);
 
     /* In long mode only FS/GS retain a source segment base.  Keep all
      * other modes and address-size overrides on the existing path. */
@@ -351,8 +406,8 @@ static bool ft_emit_string_body(uint32_t **out,
     if (ft_string_is_movs(id) || ft_string_is_cmps(id) ||
         ft_string_is_lods(id)) {
         if (src_addr == la_t3 &&
-            !ft_emit_string_addr_scratch(out, src_addr, ft_gpr(rsi_index),
-                                         fields->segment, fields->addr32,
+            !ft_emit_string_operand_addr(out, src_addr, ft_gpr(rsi_index),
+                                         src_seg, fields,
                                          addr_scratch)) {
             return false;
         }
@@ -368,9 +423,17 @@ static bool ft_emit_string_body(uint32_t **out,
 
     if (ft_string_is_movs(id) || ft_string_is_stos(id) ||
         ft_string_is_cmps(id) || ft_string_is_scas(id)) {
+#ifdef QUICKTRANS_LATU_I386
+        if (ft_string_is_scas(id) && !fields->addr16) {
+            /* In i386 mode only the low 32 bits of ES.base + EDI matter. */
+            ft_emit_load_env(out, dst_addr, offsetof(CPUX86State, segs[R_ES].base),
+                             FT_LA_LD_TARGET);
+            ft_emit_segment_sum(out, dst_addr, dst_addr, ft_gpr(rdi_index));
+        } else
+#endif
         if (dst_addr == la_t4 &&
-            !ft_emit_string_addr_scratch(out, dst_addr, ft_gpr(rdi_index),
-                                         es_index, fields->addr32,
+            !ft_emit_string_operand_addr(out, dst_addr, ft_gpr(rdi_index),
+                                         dst_seg, fields,
                                          addr_scratch)) {
             return false;
         }
@@ -412,6 +475,11 @@ static bool ft_emit_string_body(uint32_t **out,
         } else
 #endif
         ft_emit_string_load_bytes(out, la_t1, dst_addr, bytes);
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+        if (defer_cmp_flags) {
+            return true;
+        }
+#endif
         if (!fields->skip_flags) {
             ft_emit_raw(out, ft_gpr2(ft_string_x86sub_op(bytes), la_t0,
                                     la_t1));
@@ -433,6 +501,14 @@ static bool ft_emit_string_body(uint32_t **out,
         } else
 #endif
         ft_emit_string_load_bytes(out, la_t1, dst_addr, bytes);
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+        if (defer_cmp_flags) {
+            if (bytes != 8 && !flat_compare) {
+                ft_emit_string_load_acc_low(out, la_t0, bytes);
+            }
+            return true;
+        }
+#endif
         if (!fields->skip_flags) {
             ft_emit_raw(out, ft_gpr2(ft_string_x86sub_op(bytes),
                                     ft_gpr(rax_index), la_t1));
@@ -457,6 +533,45 @@ static bool ft_emit_string_body(uint32_t **out,
 
     return false;
 }
+
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+static int ft_emit_i386_rep_lodsb(uint32_t *code)
+{
+    uint32_t *out = code;
+    uint32_t *skip, *loop;
+    int index = ft_gpr(rsi_index);
+    int count = ft_gpr(rcx_index);
+    int back;
+
+    FT_LA_BSTRPICK_D_EMIT(&out, count, count, 31, 0);
+    skip = out++;
+    ft_emit_load_env(&out, la_t3, offsetof(CPUX86State, segs[ds_index].base),
+                     FT_LA_LD_TARGET);
+
+    /* A signed word offset around 2^31 spans every 32-bit address. */
+    FT_LA_LU12I_W_EMIT(&out, la_t4, -(1 << 19));
+    FT_LA_LU32I_D_EMIT(&out, la_t4, 0);
+    FT_LA_ADD_W_EMIT(&out, la_t3, index, la_t3);
+    FT_LA_ADD_W_EMIT(&out, la_t3, la_t3, la_t4);
+    FT_LA_BSTRPICK_D_EMIT(&out, la_t2, la_a6, 10, 10);
+    FT_LA_SUB_D_EMIT(&out, la_t2, la_zero, la_t2);
+    FT_LA_ORI_EMIT(&out, la_t2, la_t2, 1);
+
+    loop = out;
+    FT_LA_LDX_BU_EMIT(&out, la_t0, la_t3, la_t4);
+    ft_emit_string_store_acc(&out, 1);
+    FT_LA_ADD_W_EMIT(&out, index, index, la_t2);
+    FT_LA_ADD_W_EMIT(&out, la_t3, la_t3, la_t2);
+    FT_LA_ADDI_D_EMIT(&out, count, count, -1);
+    back = loop - out;
+    FT_LA_BNE_EMIT(&out, count, la_zero, back);
+    /* A fault exposes only the i386 ESI. Restore its normal host
+     * representation before translating the next guest instruction. */
+    FT_LA_BSTRPICK_D_EMIT(&out, index, index, 31, 0);
+    *skip = FT_LA_BEQ(count, la_zero, out - skip);
+    return out - code;
+}
+#endif
 
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
 static void ft_emit_rep_stos_fast64(uint32_t **out, bool is_stosq,
@@ -605,6 +720,9 @@ static int ft_emit_string_template(const FastTemplateFields *fields, Translation
     bool adjust_rsi;
     bool adjust_rdi;
     bool hoist_step = false;
+    bool normalized_indices = false;
+    bool defer_cmp_flags = false;
+    int cmp_left = la_t0, cmp_right = la_zero;
     FastBranchLabel loop = { 0 };
     FastBranchLabel zero_count = { 0 };
     FastBranchFixup zero_count_fixup;
@@ -625,6 +743,12 @@ static int ft_emit_string_template(const FastTemplateFields *fields, Translation
     (void)tb;
     (void)pc;
 
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+    if (fields->id == dt_X86_INS_LODSB && fields->prefix0 == dt_X86_PREFIX_REP &&
+        fields->addr32 && !fields->addr16 && fields->segment < 0) {
+        return ft_emit_i386_rep_lodsb(code);
+    }
+#endif
     if (!ft_string_width(fields, &bytes)) {
         return 0;
     }
@@ -647,12 +771,41 @@ static int ft_emit_string_template(const FastTemplateFields *fields, Translation
     if (rep) {
 #if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
         if (fields->addr32) {
+#if defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+            if (cmp_loop && tb && (tb->flags & HF_CS64_MASK) &&
+                !(tb->flags & HF_TF_MASK) && !singlestep && current_cpu &&
+                !current_cpu->singlestep_enabled && !ft_primary_debug_live_enabled()) {
+                defer_cmp_flags = true;
+                cmp_right = la_t1;
+                if (ft_string_is_scas(fields->id) && bytes == 8) {
+                    cmp_left = ft_gpr(rax_index);
+                }
+            }
+            normalized_indices = tb && (tb->flags & HF_CS64_MASK) &&
+                                 (ft_string_is_movs(fields->id) ||
+                                  ft_string_is_stos(fields->id));
+            if (normalized_indices) {
+                /* REP MOVS/STOS truncate the address registers even when
+                 * ECX is zero or the first memory access faults. */
+                if (adjust_rsi) {
+                    FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rsi_index),
+                                          ft_gpr(rsi_index), 31, 0);
+                }
+                FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rdi_index),
+                                      ft_gpr(rdi_index), 31, 0);
+            }
+#endif
             FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rcx_index),
                                 ft_gpr(rcx_index), 31, 0);
         }
 #endif
+#ifdef QUICKTRANS_LATU_I386
+        if (fields->addr16) {
+            FT_LA_BSTRPICK_D_EMIT(&out, la_t1, ft_gpr(rcx_index), 15, 0);
+        }
+#endif
         ft_emit_branch_placeholder(&out, &zero_count_fixup, FT_BRANCH_BEQ,
-                                   ft_gpr(rcx_index), la_zero, &zero_count);
+                                   FT_STRING_COUNT(fields), la_zero, &zero_count);
     }
 
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
@@ -663,45 +816,143 @@ static int ft_emit_string_template(const FastTemplateFields *fields, Translation
     }
 #endif
 
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+    if (rep && fields->addr32 && !fields->addr16 && fields->segment < 0 &&
+        (fields->id == dt_X86_INS_LODSW || fields->id == dt_X86_INS_LODSD)) {
+        FastBranchFixup again;
+        int scale = bytes == 2 ? 0 : 1;
+        int index = ft_gpr(rsi_index);
+        int count = ft_gpr(rcx_index);
+
+        /* The instruction uses DS even without a segment prefix. Keep
+         * ESI and the linear address separately, both modulo 2^32. */
+        ft_emit_load_env(&out, la_t3, offsetof(CPUX86State, segs[ds_index].base),
+                         FT_LA_LD_TARGET);
+        ft_emit_segment_sum(&out, la_t3, index, la_t3);
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t2, la_a6, 10, 10);
+        FT_LA_SUB_D_EMIT(&out, la_t2, la_zero, la_t2);
+        FT_LA_ORI_EMIT(&out, la_t2, la_t2, 1);
+
+        ft_bind_branch_label(&loop, out);
+        ft_emit_string_load_wide(&out, la_t0, la_t3, bytes);
+        ft_emit_string_store_acc(&out, bytes);
+        FT_LA_ALSL_WU_EMIT(&out, index, la_t2, index, scale);
+        FT_LA_ALSL_WU_EMIT(&out, la_t3, la_t2, la_t3, scale);
+        FT_LA_ADDI_D_EMIT(&out, count, count, -1);
+        ft_emit_branch_placeholder(&out, &again, FT_BRANCH_BNE, count,
+                                   la_zero, &loop);
+        ft_resolve_branch_fixup(&again);
+        ft_bind_branch_label(&zero_count, out);
+        ft_resolve_branch_fixup(&zero_count_fixup);
+        return out - code;
+    }
+#endif
 #ifdef QUICKTRANS_LATU
     /* Native-width accesses and t1 address scratch leave t2 intact,
      * including long-mode strings with a 32-bit address override. */
+#ifdef QUICKTRANS_LATU_I386
+    /* CMPSD address formation uses t1, leaving the direction step in t2. */
+    hoist_step = rep && fields->id == dt_X86_INS_CMPSD && !fields->addr16;
+#else
     hoist_step = rep && tb && (tb->flags & HF_CS64_MASK);
+#endif
+#if defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+    bool flat_compare = defer_cmp_flags &&
+                        fields->segment != fs_index && fields->segment != gs_index;
+    bool scaled_compare_step = flat_compare && bytes != 1;
+    bool biased_cmpsb = flat_compare && fields->id == dt_X86_INS_CMPSB;
+    if (flat_compare && ft_string_is_scas(fields->id) && bytes != 8) {
+        ft_emit_string_load_acc_low(&out, la_t0, bytes);
+    }
+    if (biased_cmpsb) {
+        /* The temporary is offset + 1, possibly exactly 4 GiB. Its -1
+         * displacement still selects the final byte of the address space. */
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t3, ft_gpr(rsi_index), 31, 0);
+        FT_LA_ADDI_D_EMIT(&out, la_t3, la_t3, 1);
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t4, ft_gpr(rdi_index), 31, 0);
+        FT_LA_ADDI_D_EMIT(&out, la_t4, la_t4, 1);
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t2, la_a6, 10, 10);
+        FT_LA_SUB_D_EMIT(&out, la_t2, la_zero, la_t2);
+    } else if (scaled_compare_step) {
+        /* With DF=0 use +1. With DF=1 use -1. ALSL.WU scales the
+         * signed increment, adds it and zero-extends the new index. */
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t2, la_a6, 10, 10);
+        FT_LA_SUB_D_EMIT(&out, la_t2, la_zero, la_t2);
+        FT_LA_ORI_EMIT(&out, la_t2, la_t2, 1);
+    } else
+#endif
     if (hoist_step && !ft_emit_string_step(&out, bytes)) {
         return 0;
     }
 #endif
     ft_bind_branch_label(&loop, out);
-    if (!ft_emit_string_body(&out, fields, bytes, tb) ||
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+    if (biased_cmpsb) {
+        FT_LA_LD_BU_EMIT(&out, la_t0, la_t3, -1);
+        FT_LA_LD_BU_EMIT(&out, la_t1, la_t4, -1);
+    } else
+#endif
+    if (!ft_emit_string_body(&out, fields, bytes, tb, normalized_indices, defer_cmp_flags) ||
         (!hoist_step && !ft_emit_string_step(&out, bytes))) {
         return 0;
     }
-    ft_emit_string_adjust(&out, fields, adjust_rsi, adjust_rdi);
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+    if (biased_cmpsb) {
+        /* After both loads, commit (offset + 1 - 2 * DF) modulo 2^32. */
+        FT_LA_ALSL_WU_EMIT(&out, ft_gpr(rsi_index), la_t2, la_t3, 0);
+        FT_LA_ALSL_WU_EMIT(&out, ft_gpr(rdi_index), la_t2, la_t4, 0);
+        FT_LA_ADDI_D_EMIT(&out, la_t3, ft_gpr(rsi_index), 1);
+        FT_LA_ADDI_D_EMIT(&out, la_t4, ft_gpr(rdi_index), 1);
+    } else if (scaled_compare_step) {
+        int scale = bytes == 8 ? 2 : bytes == 4 ? 1 : 0;
+
+        if (adjust_rsi) {
+            FT_LA_ALSL_WU_EMIT(&out, ft_gpr(rsi_index), la_t2,
+                               ft_gpr(rsi_index), scale);
+        }
+        FT_LA_ALSL_WU_EMIT(&out, ft_gpr(rdi_index), la_t2,
+                           ft_gpr(rdi_index), scale);
+    } else
+#endif
+    {
+        ft_emit_string_adjust(&out, fields, adjust_rsi, adjust_rdi);
+    }
 
     if (rep) {
-        FT_LA_ADDI_D_EMIT(&out, ft_gpr(rcx_index), ft_gpr(rcx_index), -1);
+        FT_LA_ADDI_D_EMIT(&out, FT_STRING_COUNT(fields), ft_gpr(rcx_index), -1);
+#ifdef QUICKTRANS_LATU_I386
+        if (fields->addr16) {
+            FT_LA_BSTRPICK_D_EMIT(&out, la_t1, la_t1, 15, 0);
+            FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(rcx_index), la_t1, 15, 0);
+        }
+#endif
         if (cmp_loop) {
-            FT_LA_BEQ_EMIT(&out, ft_gpr(rcx_index), la_zero,
+            FT_LA_BEQ_EMIT(&out, FT_STRING_COUNT(fields), la_zero,
                            (out + 2) - out);
             if (fields->prefix0 == dt_X86_PREFIX_REP) {
                 FastBranchFixup loop_fixup;
 
                 ft_emit_branch_placeholder(&out, &loop_fixup, FT_BRANCH_BEQ,
-                                           la_t0, la_zero, &loop);
+                                           cmp_left, cmp_right, &loop);
                 ft_resolve_branch_fixup(&loop_fixup);
             } else {
                 FastBranchFixup loop_fixup;
 
                 ft_emit_branch_placeholder(&out, &loop_fixup, FT_BRANCH_BNE,
-                                           la_t0, la_zero, &loop);
+                                           cmp_left, cmp_right, &loop);
                 ft_resolve_branch_fixup(&loop_fixup);
             }
         } else {
             FastBranchFixup loop_fixup;
 
             ft_emit_branch_placeholder(&out, &loop_fixup, FT_BRANCH_BNE,
-                                       ft_gpr(rcx_index), la_zero, &loop);
+                                       FT_STRING_COUNT(fields), la_zero, &loop);
             ft_resolve_branch_fixup(&loop_fixup);
+        }
+        /* Leave the entry flags visible until all faulting accesses complete. */
+        if (defer_cmp_flags && !fields->skip_flags) {
+            ft_emit_raw(&out, ft_gpr2(ft_string_x86sub_op(bytes),
+                                      cmp_left, cmp_right));
         }
         ft_bind_branch_label(&zero_count, out);
         ft_resolve_branch_fixup(&zero_count_fixup);
@@ -752,19 +1003,19 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
         static_context = ft_emit_nofp_helper_prologue(&out);
         ft_emit_li64(&out, la_t0, pc);
         ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
-                          FT_LA_OPCODE_ST_D);
+                          FT_LA_ST_TARGET);
         ft_emit_io_check(&out, fields, tb, bytes, static_context);
         ft_emit_nofp_helper_epilogue(&out, static_context);
     }
 
     if (rep) {
-        int count = ft_gpr(rcx_index);
+        int count = FT_STRING_COUNT(fields);
         if (is_in && fields->addr32 && (tb->flags & HF_CS64_MASK)) {
             FT_LA_BSTRPICK_D_EMIT(&out, la_t0, count, 31, 0);
             count = la_t0;
         }
         ft_emit_branch_placeholder(&out, &zero_count_fixup, FT_BRANCH_BEQ,
-                                   ft_gpr(rcx_index), la_zero, &cleanup);
+                                   count, la_zero, &cleanup);
     }
 
 #ifdef LATX_HAS_REP_INS_HELPER
@@ -773,7 +1024,7 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
     if (bulk) {
         static_context = ft_emit_nofp_helper_prologue(&out);
         ft_emit_li64(&out, la_t0, pc);
-        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv), FT_LA_OPCODE_ST_D);
+        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv), FT_LA_ST_TARGET);
         ft_emit_cpu_env_ptr(&out, la_a0);
         FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, bytes * 8);
         FT_LA_ADDI_D_EMIT(&out, la_a2, la_zero, fields->addr32 ? 4 : 8);
@@ -808,7 +1059,7 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
     static_context = ft_emit_nofp_helper_prologue(&out);
     ft_emit_li64(&out, la_t0, pc);
     ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
-                      FT_LA_OPCODE_ST_D);
+                      FT_LA_ST_TARGET);
     ft_emit_io_can_do(&out, tb, true);
     ft_emit_cpu_env_ptr(&out, la_a0);
     ft_emit_io_port_arg(&out, fields);
@@ -849,7 +1100,7 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
             FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rcx_index), ft_gpr(rcx_index), 31, 0);
         }
         ft_emit_branch_placeholder(&out, &loop_fixup, FT_BRANCH_BNE,
-                                   ft_gpr(rcx_index), la_zero, &loop);
+                                   FT_STRING_COUNT(fields), la_zero, &loop);
         ft_resolve_branch_fixup(&loop_fixup);
         ft_bind_branch_label(&cleanup, out);
         ft_resolve_branch_fixup(&zero_count_fixup);

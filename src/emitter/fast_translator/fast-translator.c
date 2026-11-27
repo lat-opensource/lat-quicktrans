@@ -1318,6 +1318,8 @@ static int ft_pattern_cc(const FastTemplateFields *f)
 #include "emit-shift.inc.c"
 #include "emit-stack.inc.c"
 #include "emit-flags.inc.c"
+static bool ft_primary_debug_live_enabled(void);
+
 #include "emit-string.inc.c"
 #include "emit-misc.inc.c"
 #include "emit-helper.inc.c"
@@ -1620,7 +1622,6 @@ static bool ft_direct_result_jcc_kind(FastAluOp op, int jcc_id,
 
 static void ft_analyze_direct_jcc_pair(FastTemplateFields *test,
                                        FastTemplateFields *jcc, bool gap);
-static bool ft_primary_debug_live_enabled(void);
 static void ft_primary_debug_emit_live_regs(uint32_t **out, target_ulong pc);
 static void ft_primary_debug_dump_code(target_ulong pc,
                                        const FastTemplateFields *fields,
