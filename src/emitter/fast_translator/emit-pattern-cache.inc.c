@@ -134,6 +134,18 @@ static int emit_template_fields(const FastTemplateFields *fields,
     unsigned index;
     int words;
 
+#ifdef QUICKTRANS_LATU_I386
+    if (ft_i386_x87_fast_rounding(fields)) {
+        return ft_emit_i386_x87_fields(fields, tb, pc, code, true, true);
+    }
+#endif
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+    if (fields->skip_flags &&
+        (fields->alu_op == FT_ALU_CMP || fields->alu_op == FT_ALU_TEST) &&
+        ft_emit_zero_code_allowed(fields)) {
+        return 0;
+    }
+#endif
     if (!ft_inst_pattern_key(fields, &key, &extra_key)) {
         return emit_template_fields_uncached(fields, tb, pc, code);
     }

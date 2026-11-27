@@ -5323,3 +5323,38 @@ simd_bin_done:
     return out - code;
 
 }
+
+#ifdef QUICKTRANS_LATU_I386
+static bool ft_i386_is_x87(const FastTemplateFields *fields)
+{
+    return fields->opcode0 >= 0xd8 && fields->opcode0 <= 0xdf;
+}
+
+static bool ft_i386_x87_fast_rounding(const FastTemplateFields *fields)
+{
+    return option_soft_fpu == 2 && option_softfpu_fast && ft_i386_is_x87(fields);
+}
+
+/* As in the legacy translator, switch once for consecutive x87 operations
+ * and return to MXCSR rounding before another instruction or a block exit. */
+static int ft_emit_i386_x87_fields(const FastTemplateFields *fields,
+                                   TranslationBlock *tb, target_ulong pc,
+                                   uint32_t *code, bool first, bool last)
+{
+    uint32_t *out = code;
+    int words;
+
+    if (first) {
+        ft_emit_i386_fp_rounding(&out, true);
+    }
+    words = emit_template_fields_uncached(fields, tb, pc, out);
+    if (words <= 0) {
+        return words;
+    }
+    out += words;
+    if (last) {
+        ft_emit_i386_fp_rounding(&out, false);
+    }
+    return out - code;
+}
+#endif

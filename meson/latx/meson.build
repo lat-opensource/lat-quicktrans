@@ -43,6 +43,7 @@ quicktrans_latx_library_sources = files(
   '../../src/templates/fast_decoder_template.c',
   '../../src/decoder/fast_decoder_sse.c',
   '../../src/emitter/fast_translator/fast-translator.c',
+  '../../src/emitter/fast_translator/x87-sqrt.c',
 )
 
 # The embedding tree creates the actual library once target-specific generated

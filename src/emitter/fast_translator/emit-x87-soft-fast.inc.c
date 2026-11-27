@@ -219,6 +219,10 @@ static bool ft_soft_x87_scale(uint32_t **out, FtSoftX87 *s)
     return true;
 }
 
+#endif
+
+#if (defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)) || \
+    (defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU))
 static bool ft_soft_x87_examine(uint32_t **out, FtSoftX87 *s)
 {
     /* Classify the original float80 bits exactly like legacy FXAM. No
@@ -230,16 +234,31 @@ static bool ft_soft_x87_examine(uint32_t **out, FtSoftX87 *s)
     const int fp = lsenv_offset_of_fpr(lsenv, 0);
     const int sw = lsenv_offset_of_status_word(lsenv);
     (void)s;
+#ifdef QUICKTRANS_LATU
+    const int env_reg = la_s8;
+    const int top = lsenv_offset_of_top(lsenv);
+    const int tag = lsenv_offset_of_tag_word(lsenv);
+    if (!ft_offset_fits_imm12(fp) || !ft_offset_fits_imm12(fp + 8) ||
+        !ft_offset_fits_imm12(sw) || !ft_offset_fits_imm12(top) ||
+        !ft_offset_fits_imm12(tag)) {
+        return false;
+    }
+    FT_LA_LD_W_EMIT(out, la_t0, env_reg, top);
+    FT_LA_SLLI_D_EMIT(out, la_t0, la_t0, 4);
+    FT_LA_ADD_D_EMIT(out, la_t0, env_reg, la_t0);
+#else
+    const int env_reg = la_s0;
     ft_soft_x87_slot_direct(out, 0, la_t0);
+#endif
     FT_LA_LD_HU_EMIT(out, la_t2, la_t0, fp + 8);
     FT_LA_LD_D_EMIT(out, la_t3, la_t0, fp);
-    FT_LA_LD_HU_EMIT(out, la_t1, la_s0, sw);
+    FT_LA_LD_HU_EMIT(out, la_t1, env_reg, sw);
     FT_LA_BSTRINS_D_EMIT(out, la_t1, la_zero, 10, 8);
     FT_LA_BSTRINS_D_EMIT(out, la_t1, la_zero, 14, 14);
     FT_LA_SRLI_D_EMIT(out, la_t4, la_t2, 15);
     FT_LA_BSTRINS_D_EMIT(out, la_t1, la_t4, 9, 9);
-    FT_LA_LD_W_EMIT(out, la_t4, la_s0, lsenv_offset_of_top(lsenv));
-    FT_LA_ADD_D_EMIT(out, la_t4, la_s0, la_t4);
+    FT_LA_LD_W_EMIT(out, la_t4, env_reg, lsenv_offset_of_top(lsenv));
+    FT_LA_ADD_D_EMIT(out, la_t4, env_reg, la_t4);
     FT_LA_LD_BU_EMIT(out, la_t4, la_t4, lsenv_offset_of_tag_word(lsenv));
     ft_emit_branch_placeholder(out, &jumps[n++], FT_BRANCH_BNE, la_t4, la_zero, &empty);
     FT_LA_BSTRPICK_D_EMIT(out, la_t2, la_t2, 14, 0);
@@ -270,11 +289,14 @@ static bool ft_soft_x87_examine(uint32_t **out, FtSoftX87 *s)
     ft_emit_li64(out, la_t4, 0x4100);
     FT_LA_OR_EMIT(out, la_t1, la_t1, la_t4);
     ft_bind_branch_label(&done, *out);
-    FT_LA_ST_H_EMIT(out, la_t1, la_s0, sw);
+    FT_LA_ST_H_EMIT(out, la_t1, env_reg, sw);
     for (unsigned i = 0; i < n; ++i) ft_resolve_branch_fixup(&jumps[i]);
     return true;
 }
 
+#endif
+
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
 static bool ft_soft_x87_load(uint32_t **out, FtSoftX87 *s,
                              const FastTemplateFields *f, target_ulong pc)
 {

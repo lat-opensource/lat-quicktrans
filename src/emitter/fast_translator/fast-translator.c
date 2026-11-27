@@ -1355,9 +1355,11 @@ static bool ft_x87_can_share_context(const FastTemplateFields *fields)
     case FT_X87_FST_M32: case FT_X87_FST_M64:
         return fields->modrm_mod != 3;
     case FT_X87_BIN_M32: case FT_X87_BIN_M64:
-    case FT_X87_FI_BIN_M16: case FT_X87_FI_BIN_M32:
         return fields->modrm_mod != 3 && fields->modrm_reg != 2 &&
                fields->modrm_reg != 3;
+    case FT_X87_FI_BIN_M16: case FT_X87_FI_BIN_M32:
+        return fields->modrm_mod != 3 && fields->modrm_reg != 3 &&
+               (fields->modrm_reg != 2 || ft_rip_relative_mem(fields));
     case FT_X87_FCOM_M32: case FT_X87_FCOM_M64:
         return fields->modrm_mod != 3 && fields->modrm_reg == 2;
     case FT_X87_BIN_REG:
@@ -1397,8 +1399,14 @@ static int ft_emit_x87_shared_context(const FastTemplateFields *fields,
                  fields->kind == FT_X87_FST_M64 || integer_store;
     bool integer = fields->kind == FT_X87_FI_BIN_M16 ||
                    fields->kind == FT_X87_FI_BIN_M32;
-    bool compare = fields->kind == FT_X87_FCOM_M32 ||
-                   fields->kind == FT_X87_FCOM_M64;
+    bool float_compare = fields->kind == FT_X87_FCOM_M32 ||
+                         fields->kind == FT_X87_FCOM_M64;
+    bool compare = float_compare || (integer && fields->modrm_reg == 2);
+    bool float_add_or_mul = (fields->kind == FT_X87_BIN_M32 ||
+                      fields->kind == FT_X87_BIN_M64) && fields->modrm_reg <= 1;
+    bool float_sub_or_div = (fields->kind == FT_X87_BIN_M32 ||
+                      fields->kind == FT_X87_BIN_M64) &&
+                     fields->modrm_reg >= 4;
     bool memory = integer || compare || fields->kind == FT_X87_BIN_M32 ||
                   fields->kind == FT_X87_BIN_M64;
     int width = fields->kind == FT_X87_FI_BIN_M16 ? 16 :
@@ -1410,7 +1418,8 @@ static int ft_emit_x87_shared_context(const FastTemplateFields *fields,
             ft_supported_base_disp_addr(fields->rex, fields->modrm, fields->sib) &&
             ft_base_from_modrm_sib(fields, &base) &&
             ft_gpr(base) >= la_s0 && ft_gpr(base) <= la_s7;
-        if (!first && !preserved_base) {
+        /* A RIP-relative operand uses no guest GPR to form its address. */
+        if (!first && !preserved_base && !((float_add_or_mul || float_sub_or_div) && ft_rip_relative_mem(fields))) {
             for (int i = 0; i < GPR_NUM; ++i) {
                 if (ft_gpr(i) < la_s0 || ft_gpr(i) > la_s7)
                     ft_emit_load_env(&out, ft_gpr(i), lsenv_offset_of_gpr(lsenv, i),
@@ -1431,13 +1440,16 @@ static int ft_emit_x87_shared_context(const FastTemplateFields *fields,
             else if (integer) FT_LA_LD_W_EMIT(&out, la_a1, addr, offset);
             else if (width == 32) FT_LA_LD_WU_EMIT(&out, la_a1, addr, offset);
             else FT_LA_LD_D_EMIT(&out, la_a1, addr, offset);
-            if (compare && !ft_emit_x87_mark_denormal_operand(&out, la_a1, width == 64))
+            if (float_compare &&
+                !ft_emit_x87_mark_denormal_operand(&out, la_a1, width == 64))
                 return 0;
-            ft_emit_cpu_env_ptr(&out, la_a0);
-            void *convert = integer ? (void *)helper_fildl_FT0 :
-                compare ? (width == 32 ? (void *)helper_flds_FT0 : (void *)helper_fldl_FT0) :
-                width == 32 ? (void *)ft_x87_memory_flds : (void *)ft_x87_memory_fldl;
-            ft_emit_host_call(&out, convert, 1u << 0);
+            if (!float_add_or_mul && !float_sub_or_div) {
+                ft_emit_cpu_env_ptr(&out, la_a0);
+                void *convert = integer ? (void *)helper_fildl_FT0 :
+                    compare ? (width == 32 ? (void *)helper_flds_FT0 : (void *)helper_fldl_FT0) :
+                    width == 32 ? (void *)ft_x87_memory_flds : (void *)ft_x87_memory_fldl;
+                ft_emit_host_call(&out, convert, 1u << 0);
+            }
         }
     }
     ft_emit_cpu_env_ptr(&out, la_a0);
@@ -1446,6 +1458,19 @@ static int ft_emit_x87_shared_context(const FastTemplateFields *fields,
         helper = integer_store ?
             (fields->kind == FT_X87_FIST_M16 ? (void *)ft_x87_helper_fist : (void *)ft_x87_helper_fistl) :
             (fields->kind == FT_X87_FST_M32 ? (void *)ft_x87_helper_fsts : (void *)ft_x87_helper_fstl);
+    } else if (float_sub_or_div) {
+        static void *const binary_helpers[4][2] = {
+            { (void *)ft_soft_fsub_m32,  (void *)ft_soft_fsub_m64  },
+            { (void *)ft_soft_fsubr_m32, (void *)ft_soft_fsubr_m64 },
+            { (void *)ft_soft_fdiv_m32,  (void *)ft_soft_fdiv_m64  },
+            { (void *)ft_soft_fdivr_m32, (void *)ft_soft_fdivr_m64 },
+        };
+        helper = binary_helpers[fields->modrm_reg - 4][width == 64];
+    } else if (float_add_or_mul) {
+        if (fields->modrm_reg == 0)
+            helper = width == 32 ? (void *)ft_soft_fadd_m32 : (void *)ft_soft_fadd_m64;
+        else
+            helper = width == 32 ? (void *)ft_soft_fmul_m32 : (void *)ft_soft_fmul_m64;
     } else if (memory) {
         static void *const helpers[8] = {
             (void *)ft_soft_memory_fadd, (void *)ft_soft_memory_fmul,

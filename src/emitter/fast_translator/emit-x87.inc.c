@@ -26,6 +26,29 @@ static int ft_emit_emms_template(const FastTemplateFields *fields, TranslationBl
 }
 
 #if defined(CONFIG_SOFTMMU) || defined(QUICKTRANS_LATU)
+#ifdef QUICKTRANS_LATU_I386
+/* SSE and x87 have separate rounding controls but share the host FCSR.
+ * Preserve its exception flags and enables while changing the rounding bits. */
+static void ft_emit_i386_fp_rounding(uint32_t **out, bool x87)
+{
+    if (x87) {
+        ft_emit_load_env(out, la_t1, lsenv_offset_of_control_word(lsenv),
+                         FT_LA_OPCODE_LD_HU);
+        FT_LA_BSTRPICK_W_EMIT(out, la_t1, la_t1, 11, 10);
+    } else {
+        ft_emit_load_env(out, la_t1, lsenv_offset_of_mxcsr(lsenv),
+                         FT_LA_OPCODE_LD_WU);
+        FT_LA_BSTRPICK_W_EMIT(out, la_t1, la_t1, 14, 13);
+    }
+    FT_LA_ANDI_EMIT(out, la_t2, la_t1, 1);
+    FT_LA_BEQ_EMIT(out, la_t2, la_zero, 2);
+    FT_LA_XORI_EMIT(out, la_t1, la_t1, 2);
+    FT_LA_MOVFCSR2GR_EMIT(out, la_t2, 0);
+    FT_LA_BSTRINS_W_EMIT(out, la_t2, la_t1, FCSR_OFF_RM + 1, FCSR_OFF_RM);
+    FT_LA_MOVGR2FCSR_EMIT(out, 0, la_t2);
+}
+#endif
+
 /* Mirror update_fp_status without a host call. cw must be la_t0.
  * Direct stores are retained for FRSTOR only: deleting these pointer moves
  * regressed measured FLDCW/FLDENV execution, despite reducing code size. */
@@ -819,7 +842,8 @@ static void ft_emit_x87_store_int(uint32_t **out, int addr, int offset,
     }
 }
 
-static void ft_emit_x87_call_unary_double(uint32_t **out, void *func)
+static void ft_emit_x87_call_double(uint32_t **out, void *func,
+                                    bool base_two)
 {
     FT_LA_FMOV_D_EMIT(out, ft_vscratch, ft_mmx(0));
     ft_emit_save_gprs_to_env(out);
@@ -829,7 +853,13 @@ static void ft_emit_x87_call_unary_double(uint32_t **out, void *func)
     FT_LA_ADDI_D_EMIT(out, la_sp, la_sp, -16);
     FT_LA_FST_D_EMIT(out, ft_vscratch + 1, la_sp, 0);
     ft_emit_host_stack_end(out);
-    FT_LA_FMOV_D_EMIT(out, 0, ft_vscratch);
+    if (base_two) {
+        FT_LA_FMOV_D_EMIT(out, 1, ft_vscratch);
+        ft_emit_li64(out, la_t0, 0x4000000000000000ULL);
+        FT_LA_MOVGR2FR_D_EMIT(out, 0, la_t0);
+    } else {
+        FT_LA_FMOV_D_EMIT(out, 0, ft_vscratch);
+    }
     ft_emit_host_call(out, func, 0);
     FT_LA_FMOV_D_EMIT(out, ft_vscratch, 0);
     ft_emit_host_stack_begin(out);
@@ -843,6 +873,11 @@ static void ft_emit_x87_call_unary_double(uint32_t **out, void *func)
         ft_emit_load_env(out, ft_gpr(i), lsenv_offset_of_gpr(lsenv, i),
                          FT_LA_OPCODE_LD_D);
     }
+}
+
+static void ft_emit_x87_call_unary_double(uint32_t **out, void *func)
+{
+    ft_emit_x87_call_double(out, func, false);
 }
 
 static void ft_emit_x87_soft_store(uint32_t **out, int addr_reg,
@@ -1215,6 +1250,11 @@ static int ft_emit_fxsave_restore_helper(uint32_t **out,
             return 0;
         }
         ft_emit_load_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_LD_WU);
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        bool sync_soft2_sse = option_soft_fpu == 2 &&
+                              latx_softfpu_sse_sync_enabled();
+
+#endif
         /* LATU hard mode exports the saved MXCSR, as the old path does. */
         if (!preserve_hard_fxsave) {
             ft_emit_mxcsr_flags_from_fcsr(out, la_t1);
@@ -1224,7 +1264,7 @@ static int ft_emit_fxsave_restore_helper(uint32_t **out,
         ft_emit_store_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_ST_W);
 #else
 #ifdef QUICKTRANS_LATU
-        if (option_soft_fpu == 1) {
+        if (option_soft_fpu == 1 || sync_soft2_sse) {
             /* helper_fxsave writes env->mxcsr into the final image. */
             ft_emit_store_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_ST_W);
         } else
@@ -1252,11 +1292,15 @@ static int ft_emit_fxsave_restore_helper(uint32_t **out,
 #endif
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
-    if (restore && option_soft_fpu == 1) {
+#ifdef QUICKTRANS_LATU_I386
+    if (restore && option_soft_fpu) {
+#else
+    if (restore && latx_softfpu_sse_sync_enabled()) {
+#endif
         /* FXRSTOR replaces pending SSE flags and rounding just like LDMXCSR. */
         ft_emit_load_env(out, la_t1, lsenv_offset_of_mxcsr(lsenv),
                          FT_LA_OPCODE_LD_WU);
-        ft_emit_fcsr_from_mxcsr(out, la_t1);
+        ft_emit_fcsr_from_mxcsr(out, la_t1, false);
     }
     if (preserve_hard_fxsave) {
         ft_emit_host_stack_begin(out);
@@ -1305,7 +1349,30 @@ static int ft_emit_fxsave_restore_helper(uint32_t **out,
     return *out - start;
 }
 
-#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+#if defined(QUICKTRANS_LATU_I386) && defined(CONFIG_LATX_AVX_OPT)
+/* Without LASX, legacy LATU keeps the upper lanes separately. Copy them
+ * into the architectural image used by the XSAVE helpers, and back. */
+static void ft_emit_i386_xsave_ymmh(uint32_t **out, bool restore)
+{
+    if (option_enable_lasx) {
+        return;
+    }
+
+    for (int i = 0; i < XMM_NUM; ++i) {
+        int image = lsenv_offset_of_xmm(lsenv, i) + 16;
+        int shadow = lsenv_offset_of_ymmh(lsenv, i);
+
+        for (int word = 0; word < 16; word += 8) {
+            ft_emit_load_env(out, la_t0, (restore ? image : shadow) + word,
+                             FT_LA_OPCODE_LD_D);
+            ft_emit_store_env(out, la_t0, (restore ? shadow : image) + word,
+                              FT_LA_OPCODE_ST_D);
+        }
+    }
+}
+#endif
+
+#ifdef FT_HAS_XSAVE_HELPER
 static int ft_emit_xsave_restore_helper(uint32_t **out,
                                         const FastTemplateFields *fields,
                                         target_ulong pc)
@@ -1358,6 +1425,9 @@ static int ft_emit_xsave_restore_helper(uint32_t **out,
     ft_emit_host_stack_end(out);
 
     ft_emit_save_fprs_to_env(out);
+#if defined(QUICKTRANS_LATU_I386) && defined(CONFIG_LATX_AVX_OPT)
+    ft_emit_i386_xsave_ymmh(out, false);
+#endif
     ft_emit_save_xmms_to_env(out);
     ft_emit_save_condition_flags(out);
 
@@ -1373,12 +1443,22 @@ static int ft_emit_xsave_restore_helper(uint32_t **out,
     if (!ft_fits_simm12(mxcsr_offset)) {
         return 0;
     }
+#ifdef QUICKTRANS_LATU_I386
+    /* As in the LATU translators, only SSE-synchronized soft modes can
+     * attribute host FCSR flags to MXCSR. */
+    if (latx_softfpu_sse_sync_enabled()) {
+        ft_emit_load_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_LD_WU);
+        ft_emit_mxcsr_flags_from_fcsr(out, la_t1);
+        ft_emit_store_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_ST_W);
+    }
+#else
     ft_emit_load_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_LD_WU);
     ft_emit_mxcsr_flags_from_fcsr(out, la_t1);
     ft_emit_store_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_ST_W);
     if (!option_soft_fpu && !ft_emit_x87_sync_status_from_fcsr(out)) {
         return 0;
     }
+#endif
 
     ft_emit_host_stack_begin(out);
     FT_LA_LD_D_EMIT(out, la_a1, la_sp, 0);
@@ -1394,7 +1474,7 @@ static int ft_emit_xsave_restore_helper(uint32_t **out,
 
     ft_emit_li64(out, la_t0, pc);
     ft_emit_store_env(out, la_t0, lsenv_offset_of_eip(lsenv),
-                      FT_LA_OPCODE_ST_D);
+                      FT_LA_ST_TARGET);
     ft_emit_cpu_env_ptr(out, la_a0);
     ft_emit_host_call(out, helper, 1u << 0);
 
@@ -1407,12 +1487,16 @@ static int ft_emit_xsave_restore_helper(uint32_t **out,
         }
     }
     ft_emit_load_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_LD_WU);
-    ft_emit_fcsr_from_mxcsr(out, la_t1);
+    ft_emit_fcsr_from_mxcsr(out, la_t1, false);
 
     ft_emit_host_stack_begin(out);
     FT_LA_ADDI_D_EMIT(out, la_sp, la_sp, 16);
     ft_emit_host_stack_end(out);
     ft_emit_x87_helper_epilogue(out);
+#if defined(QUICKTRANS_LATU_I386) && defined(CONFIG_LATX_AVX_OPT)
+    ft_emit_i386_xsave_ymmh(out, true);
+#endif
+#ifdef CONFIG_SOFTMMU
     /* Pure soft-FPU mode keeps x87 state in env. Enabling LBT register
      * mapping here would also remap registers used by native C code. */
     if (fields->kind == FT_HELPER_XRSTOR && option_soft_fpu == 2) {
@@ -1427,6 +1511,7 @@ static int ft_emit_xsave_restore_helper(uint32_t **out,
             return 0;
         }
     }
+#endif
     return *out - start;
 }
 #endif
@@ -1462,9 +1547,25 @@ static bool ft_emit_x87_environment_fallback(uint32_t **out,
 }
 #endif
 
-static bool ft_emit_x87_latu_fldenv(uint32_t **out,
-                                   const FastTemplateFields *f,
-                                   target_ulong pc, FtSoftEnv *s, bool regs);
+#ifdef QUICKTRANS_LATU
+static bool ft_emit_x87_latu_fldenv_mode2(uint32_t **out,
+                                         const FastTemplateFields *f,
+                                         target_ulong pc, FtSoftEnv *s,
+                                         bool regs);
+#endif
+
+static inline bool ft_emit_x87_latu_fldenv(uint32_t **out,
+                                          const FastTemplateFields *f,
+                                          target_ulong pc, FtSoftEnv *s,
+                                          bool regs)
+{
+#ifdef QUICKTRANS_LATU
+    return option_soft_fpu == 2 &&
+           ft_emit_x87_latu_fldenv_mode2(out, f, pc, s, regs);
+#else
+    return false;
+#endif
+}
 
 static bool ft_emit_x87_latu_fstenv(uint32_t **out,
                                    const FastTemplateFields *f,
@@ -1475,9 +1576,12 @@ static int ft_emit_fsave_restore_helper(uint32_t **out,
                                         target_ulong pc, bool restore)
 {
     uint32_t *start = *out;
+    bool wrapped_save = false;
     bool save_address = true;
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
-    save_address = !option_soft_fpu;
+    wrapped_save = !restore && fields->prefix2 != dt_X86_PREFIX_OPSIZE &&
+                   ft_x87_latu_legacy_no_tag();
+    save_address = !option_soft_fpu && !wrapped_save;
 #endif
     int addr;
     int offset;
@@ -1503,7 +1607,11 @@ static int ft_emit_fsave_restore_helper(uint32_t **out,
     }
 #endif
 
-    ft_emit_save_gprs_to_env(out);
+    if (wrapped_save) {
+        ft_emit_helper_prologue(out);
+    } else {
+        ft_emit_save_gprs_to_env(out);
+    }
     if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
         return 0;
     }
@@ -1524,11 +1632,13 @@ static int ft_emit_fsave_restore_helper(uint32_t **out,
         ft_emit_host_stack_end(out);
     }
 
-    ft_emit_save_fprs_to_env(out);
-    ft_emit_save_xmms_to_env(out);
-    ft_emit_save_condition_flags(out);
+    if (!wrapped_save) {
+        ft_emit_save_fprs_to_env(out);
+        ft_emit_save_xmms_to_env(out);
+        ft_emit_save_condition_flags(out);
+    }
 
-    if (!option_soft_fpu) {
+    if (!option_soft_fpu && !wrapped_save) {
         ft_emit_cpu_env_ptr(out, la_a0);
         ft_emit_host_call(out, (void *)ft_convert_fpregs_64_to_x80,
                           1u << 0);
@@ -1548,7 +1658,7 @@ static int ft_emit_fsave_restore_helper(uint32_t **out,
     /* The old translator has no explicit 14-byte no-tag policy. Keep that
      * format on its existing helper rather than guessing a new tag value.
      */
-    if (!restore && data32 && ft_x87_latu_legacy_no_tag()) {
+    if (wrapped_save) {
         save_helper = (void *)ft_x87_latu_fsave32_no_tag;
     }
 #endif
@@ -1563,7 +1673,7 @@ static int ft_emit_fsave_restore_helper(uint32_t **out,
     }
 #endif
 
-    if (!option_soft_fpu) {
+    if (!option_soft_fpu && !wrapped_save) {
         ft_emit_cpu_env_ptr(out, la_a0);
         ft_emit_host_call(out, (void *)ft_convert_fpregs_x80_to_64,
                           1u << 0);
@@ -1649,16 +1759,15 @@ static bool ft_emit_x87_latu_fstenv(uint32_t **out,
 #endif
 }
 
+#ifdef QUICKTRANS_LATU
 /* Same-page mode-2 FLDENV: preserve the helper for partial-access faults. */
-static bool ft_emit_x87_latu_fldenv(uint32_t **out,
+static bool ft_emit_x87_latu_fldenv_mode2(uint32_t **out,
                                    const FastTemplateFields *f,
                                    target_ulong pc, FtSoftEnv *s, bool regs)
 {
-#ifdef QUICKTRANS_LATU
     int addr;
     bool data32 = f->prefix2 != dt_X86_PREFIX_OPSIZE;
     uint32_t *start = *out;
-    if (option_soft_fpu != 2) return false;
     if (regs && lsenv_offset_of_fpr(lsenv, 1) -
                 lsenv_offset_of_fpr(lsenv, 0) != 16) return false;
     if (!ft_emit_rip_or_mem_addr(out, f, pc, &addr)) {
@@ -1666,11 +1775,19 @@ static bool ft_emit_x87_latu_fldenv(uint32_t **out,
         return false;
     }
     FT_LA_ADDI_D_EMIT(out, la_t4, addr, ft_mem_access_offset(f, addr));
-    FT_LA_ANDI_EMIT(out, la_t0, la_t4, 4095);
-    int bytes = regs ? (data32 ? 108 : 94) : (data32 ? 10 : 6);
-    ft_emit_li32(out, la_t1, 4096 - bytes);
-    ft_emit_branch_placeholder(out, &s->guard[s->count++], FT_BRANCH_BLTU,
-                               la_t1, la_t0, &s->slow);
+    /* All three FLDENV reads precede the first architectural write. */
+#ifdef QUICKTRANS_LATU_I386
+    bool guard_page = regs;
+#else
+    bool guard_page = true;
+#endif
+    if (guard_page) {
+        FT_LA_ANDI_EMIT(out, la_t0, la_t4, 4095);
+        int bytes = regs ? (data32 ? 108 : 94) : (data32 ? 10 : 6);
+        ft_emit_li32(out, la_t1, 4096 - bytes);
+        ft_emit_branch_placeholder(out, &s->guard[s->count++], FT_BRANCH_BLTU,
+                                   la_t1, la_t0, &s->slow);
+    }
     /* These three reads cover exactly the fields consumed by do_fldenv. */
     FT_LA_LD_HU_EMIT(out, la_t0, la_t4, 0);
     FT_LA_LD_HU_EMIT(out, la_a1, la_t4, data32 ? 4 : 2);
@@ -1693,13 +1810,14 @@ static bool ft_emit_x87_latu_fldenv(uint32_t **out,
     FT_LA_OR_EMIT(out, la_a1, la_a1, la_t1);
     ft_emit_store_env(out, la_a1, lsenv_offset_of_status_word(lsenv),
                       FT_LA_OPCODE_ST_H);
-    FT_LA_OR_EMIT(out, la_t3, la_zero, la_zero);
-    for (int i = 0; i < 8; ++i) {
-        FT_LA_BSTRPICK_W_EMIT(out, la_t1, la_a0, i * 2 + 1, i * 2);
-        FT_LA_XORI_EMIT(out, la_t1, la_t1, 3);
-        FT_LA_SLTUI_EMIT(out, la_t1, la_t1, 1);
-        if (i) FT_LA_SLLI_D_EMIT(out, la_t1, la_t1, i * 8);
-        FT_LA_OR_EMIT(out, la_t3, la_t3, la_t1);
+    /* An empty x87 tag has both bits set. Keep one bit for each tag,
+     * then place it in the low bit of the corresponding state byte. */
+    FT_LA_SRLI_W_EMIT(out, la_t1, la_a0, 1);
+    FT_LA_AND_EMIT(out, la_t1, la_t1, la_a0);
+    FT_LA_ANDI_EMIT(out, la_t3, la_t1, 1);
+    for (int i = 1; i < 8; ++i) {
+        FT_LA_SRLI_W_EMIT(out, la_t2, la_t1, i * 2);
+        FT_LA_BSTRINS_D_EMIT(out, la_t3, la_t2, i * 8, i * 8);
     }
     ft_emit_store_env(out, la_t3, lsenv_offset_of_tag_word(lsenv),
                       FT_LA_OPCODE_ST_D);
@@ -1717,16 +1835,91 @@ static bool ft_emit_x87_latu_fldenv(uint32_t **out,
             if (i != 7) FT_LA_ADDI_W_EMIT(out, la_t2, la_t2, 1);
         }
     }
+    if (!guard_page) {
+        return true;
+    }
     ft_emit_branch_placeholder(out, &s->finish, FT_BRANCH_B, 0, 0, &s->done);
     ft_bind_branch_label(&s->slow, *out);
     ft_resolve_branch_fixup(&s->guard[0]);
     s->active = true;
     return true;
-#else
-    (void)out; (void)f; (void)pc; (void)s; (void)regs;
-    return false;
-#endif
 }
+#endif
+
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && defined(TARGET_X86_64)
+/* For a same-page image the first store checks permission before changing
+ * guest state. Cross-page saves retain the helper's ordered partial writes. */
+static bool ft_emit_x87_latu_fstenv_rip28(uint32_t **out,
+                                          const FastTemplateFields *fields,
+                                          target_ulong pc)
+{
+    target_ulong target = pc + fields->size + fields->disp;
+    int status = lsenv_offset_of_fp_status(lsenv);
+
+    if (!ft_x87_latu_legacy_no_tag() || fields->addr32 || fields->segment >= 0 ||
+        fields->modrm_mod != 0 || fields->modrm_rm != 5 ||
+        (target & 4095) > 4096 - 28) {
+        return false;
+    }
+    if (!ft_emit_guest_addr(out, la_t4, target)) {
+        return false;
+    }
+    FT_LA_LD_HU_EMIT(out, la_t3, la_s8, lsenv_offset_of_control_word(lsenv));
+    FT_LA_ST_W_EMIT(out, la_t3, la_t4, 0);
+
+    /* Fold native sticky exceptions, retaining the saved software TOP. */
+    FT_LA_LD_HU_EMIT(out, la_t0, la_s8, lsenv_offset_of_status_word(lsenv));
+    FT_LA_MOVFCSR2GR_EMIT(out, la_t1, 0);
+    FT_LA_BITREV_W_EMIT(out, la_t2, la_t1);
+    FT_LA_BSTRPICK_D_EMIT(out, la_t2, la_t2, 15, 11);
+    FT_LA_BSTRINS_D_EMIT(out, la_t2, la_t2, 5, 1);
+    FT_LA_ANDI_EMIT(out, la_t2, la_t2, 0x3d);
+    FT_LA_OR_EMIT(out, la_t0, la_t0, la_t2);
+    FT_LA_OR_EMIT(out, la_t2, la_t0, la_zero);
+    FT_LA_X86MFTOP_EMIT(out, la_t3);
+    FT_LA_BSTRINS_W_EMIT(out, la_t0, la_t3, 13, 11);
+    FT_LA_ST_W_EMIT(out, la_t0, la_t4, 4);
+
+    /* Each of the eight tag bytes is 0 (valid) or 1 (empty). Duplicate
+     * its status as the two bits used by the unchecked tag policy. */
+    FT_LA_FLD_D_EMIT(out, ft_vscratch, la_s8, lsenv_offset_of_tag_word(lsenv));
+    FT_LA_VSLLI_B_EMIT(out, ft_vscratch, ft_vscratch, 7);
+    FT_LA_VILVL_B_EMIT(out, ft_vscratch, ft_vscratch, ft_vscratch);
+    ft_emit_raw(out, FT_LA_OPCODE_VMSKLTZ_B | ft_vscratch | (ft_vscratch << 5));
+    FT_LA_FST_S_EMIT(out, ft_vscratch, la_t4, 8);
+    for (int i = 12; i < 28; i += 4) {
+        FT_LA_ST_W_EMIT(out, la_zero, la_t4, i);
+    }
+
+    /* Commit x87 state only after all seven guest stores succeed. */
+    FT_LA_ST_H_EMIT(out, la_t2, la_s8, lsenv_offset_of_status_word(lsenv));
+    FT_LA_LD_HU_EMIT(out, la_t3, la_s8, lsenv_offset_of_control_word(lsenv));
+
+    /* Mirror update_fp_status. No floating operation intervenes between
+     * selecting the guest rounding mode and masking its exception enables. */
+    FT_LA_BSTRPICK_W_EMIT(out, la_t0, la_t3, 11, 10);
+    FT_LA_ST_B_EMIT(out, la_t0, la_s8,
+                     status + offsetof(float_status, float_rounding_mode));
+    FT_LA_ANDI_EMIT(out, la_t2, la_t0, 1);
+    FT_LA_SLLI_W_EMIT(out, la_t2, la_t2, 1);
+    FT_LA_XOR_EMIT(out, la_t0, la_t0, la_t2);
+    FT_LA_BSTRINS_W_EMIT(out, la_t1, la_t0, FCSR_OFF_RM + 1, FCSR_OFF_RM);
+    FT_LA_BSTRPICK_W_EMIT(out, la_t0, la_t3, 9, 8);
+    ft_emit_li64(out, la_t2, floatx80_precision_s |
+                  (floatx80_precision_x << 8) | (floatx80_precision_d << 16) |
+                  (floatx80_precision_x << 24));
+    FT_LA_SLLI_W_EMIT(out, la_t0, la_t0, 3);
+    FT_LA_SRL_D_EMIT(out, la_t2, la_t2, la_t0);
+    FT_LA_ST_B_EMIT(out, la_t2, la_s8,
+                     status + offsetof(float_status, floatx80_rounding_precision));
+    FT_LA_ORI_EMIT(out, la_t3, la_t3, X87_CR_EXCP_MASK);
+    FT_LA_ST_H_EMIT(out, la_t3, la_s8, lsenv_offset_of_control_word(lsenv));
+    FT_LA_BSTRINS_W_EMIT(out, la_t1, la_zero, FCSR_OFF_FLAGS_V, FCSR_OFF_FLAGS_I);
+    FT_LA_BSTRINS_W_EMIT(out, la_t1, la_zero, FCSR_OFF_EN_V, FCSR_OFF_EN_I);
+    FT_LA_MOVGR2FCSR_EMIT(out, 0, la_t1);
+    return true;
+}
+#endif
 
 static int ft_emit_fenv_helper(uint32_t **out,
                                const FastTemplateFields *fields,
@@ -1750,9 +1943,20 @@ static int ft_emit_fenv_helper(uint32_t **out,
         return 0;
     }
 
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && defined(TARGET_X86_64)
+    if (!restore && data32 && ft_emit_x87_latu_fstenv_rip28(out, fields, pc)) {
+        return *out - start;
+    }
+#endif
+
     FtSoftEnv fast = {0};
     bool latu_direct = restore ? ft_emit_x87_latu_fldenv(out, fields, pc, &fast, false) :
                                  ft_emit_x87_latu_fstenv(out, fields, pc, &fast, false);
+#ifdef QUICKTRANS_LATU_I386
+    if (restore && latu_direct && !fast.active) {
+        return *out - start;
+    }
+#endif
     if (!latu_direct) {
         ft_emit_soft_environment(out, fields, pc, restore, 0, &fast);
     }
@@ -1879,7 +2083,17 @@ static int ft_emit_fenv_helper(uint32_t **out,
                           FT_LA_OPCODE_ST_B);
     }
 #endif
-    ft_emit_x87_helper_epilogue(out);
+    if (preserve_hard_regs) {
+        /* A successful FNSTENV does not change guest GPRs. The complete
+         * pre-call snapshot is still available for a fault inside the helper. */
+        int first_gpr = 0;
+        while (first_gpr < 8 && ft_gpr(first_gpr) == la_s0 + first_gpr) {
+            ++first_gpr;
+        }
+        ft_emit_helper_epilogue_gprs(out, first_gpr);
+    } else {
+        ft_emit_x87_helper_epilogue(out);
+    }
     ft_soft_environment_end(out, &fast);
     return *out - start;
 }
@@ -3142,6 +3356,12 @@ static int ft_emit_x87_body(const FastTemplateFields *fields, TranslationBlock *
         } else {
             FT_LA_FLD_D_EMIT(&out, ft_mmx(7), addr,
                              ft_mem_access_offset(fields, addr));
+#ifdef QUICKTRANS_LATU_I386
+            /* Match legacy FLD m64: conversion to x87 quiets a signaling NaN. */
+            FT_LA_FCVT_LD_D_EMIT(&out, ft_vscratch, ft_mmx(7));
+            FT_LA_FCVT_UD_D_EMIT(&out, ft_mmx(7), ft_mmx(7));
+            FT_LA_FCVT_D_LD_EMIT(&out, ft_mmx(7), ft_vscratch, ft_mmx(7));
+#endif
         }
         FT_LA_X86DECTOP_EMIT(&out);
         ft_emit_x87_mark_current_tag(&out, 0);
@@ -3476,9 +3696,18 @@ static int ft_emit_x87_body(const FastTemplateFields *fields, TranslationBlock *
             ft_emit_helper_prologue(&out);
             ft_emit_cpu_env_ptr(&out, la_a0);
             FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, st_index);
-            FT_LA_ADDI_D_EMIT(&out, la_a2, la_zero,
-                              quiet | ((fields->kind == FT_X87_FCOMIP_REG) << 1));
-            ft_emit_host_call(&out, (void *)ft_x87_helper_fcomi, 1u << 0);
+#ifdef QUICKTRANS_LATU
+            if (fields->kind == FT_X87_FCOMI_REG) {
+                ft_emit_host_call(&out, quiet ? (void *)ft_x87_fucomi_nopop :
+                                                (void *)ft_x87_fcomi_nopop,
+                                  1u << 0);
+            } else
+#endif
+            {
+                FT_LA_ADDI_D_EMIT(&out, la_a2, la_zero,
+                                  quiet | ((fields->kind == FT_X87_FCOMIP_REG) << 1));
+                ft_emit_host_call(&out, (void *)ft_x87_helper_fcomi, 1u << 0);
+            }
             ft_emit_x87_helper_epilogue(&out);
             break;
         }
@@ -3572,35 +3801,36 @@ static int ft_emit_x87_body(const FastTemplateFields *fields, TranslationBlock *
                     }
                     FT_LA_ADD_D_EMIT(&out, la_t2, la_s8, la_t0);
                     FT_LA_LD_BU_EMIT(&out, la_t2, la_t2, tag);
-                    ft_emit_branch_placeholder(&out, &guards[0],
-                                               FT_BRANCH_BNE, la_t2,
-                                               la_zero, &slow);
-                    if (!same_slot) {
+                    if (same_slot) {
+                        /* A valid self-move retains the slot and C1 for
+                         * either condition. An empty slot needs the helper. */
+                        ft_emit_branch_placeholder(&out, &finish,
+                                                   FT_BRANCH_BEQ, la_t2,
+                                                   la_zero, &done);
+                    } else {
+                        ft_emit_branch_placeholder(&out, &guards[0],
+                                                   FT_BRANCH_BNE, la_t2,
+                                                   la_zero, &slow);
                         FT_LA_ADD_D_EMIT(&out, la_t2, la_s8, la_t1);
                         FT_LA_LD_BU_EMIT(&out, la_t2, la_t2, tag);
                         ft_emit_branch_placeholder(&out, &guards[1],
                                                    FT_BRANCH_BNE, la_t2,
                                                    la_zero, &slow);
-                    }
-                    /* Stack faults must be checked even for false conditions.
-                     * Valid operands retain C1, as in the existing helper. */
-                    FT_LA_SETX86J_EMIT(&out, la_t2, cond);
-                    ft_emit_branch_placeholder(&out, &skip, FT_BRANCH_BEQ,
-                                               la_t2, la_zero, &done);
-                    FT_LA_SLLI_D_EMIT(&out, la_t0, la_t0, 4);
-                    FT_LA_ADD_D_EMIT(&out, la_t0, la_s8, la_t0);
-                    if (!same_slot) {
-                        FT_LA_SLLI_D_EMIT(&out, la_t1, la_t1, 4);
-                        FT_LA_ADD_D_EMIT(&out, la_t1, la_s8, la_t1);
-                    }
-                    FT_LA_VLD_EMIT(&out, ft_vscratch,
-                                    same_slot ? la_t0 : la_t1, fp);
-                    FT_LA_VST_EMIT(&out, ft_vscratch, la_t0, fp);
-                    ft_emit_branch_placeholder(&out, &finish,
-                                               FT_BRANCH_B, 0, 0, &done);
-                    ft_bind_branch_label(&slow, out);
-                    ft_resolve_branch_fixup(&guards[0]);
-                    if (!same_slot) {
+                        /* Stack faults must be checked even for false conditions.
+                         * Valid operands retain C1, as in the existing helper. */
+                        FT_LA_X86MFFLAG_EMIT(&out, la_t2, flag_mask);
+                        ft_emit_branch_placeholder(&out, &skip,
+                                                   skip_when_set ? FT_BRANCH_BNE : FT_BRANCH_BEQ,
+                                                   la_t2, la_zero, &done);
+                        FT_LA_ALSL_D_EMIT(&out, la_t0, la_t0, la_s8, 3);
+                        FT_LA_ALSL_D_EMIT(&out, la_t1, la_t1, la_s8, 3);
+                        FT_LA_VLD_EMIT(&out, ft_vscratch,
+                                        la_t1, fp);
+                        FT_LA_VST_EMIT(&out, ft_vscratch, la_t0, fp);
+                        ft_emit_branch_placeholder(&out, &finish,
+                                                   FT_BRANCH_B, 0, 0, &done);
+                        ft_bind_branch_label(&slow, out);
+                        ft_resolve_branch_fixup(&guards[0]);
                         ft_resolve_branch_fixup(&guards[1]);
                     }
                 }
@@ -3615,7 +3845,9 @@ static int ft_emit_x87_body(const FastTemplateFields *fields, TranslationBlock *
 #ifdef QUICKTRANS_LATU
             if (direct) {
                 ft_bind_branch_label(&done, out);
-                ft_resolve_branch_fixup(&skip);
+                if (fields->modrm_rm != 0) {
+                    ft_resolve_branch_fixup(&skip);
+                }
                 ft_resolve_branch_fixup(&finish);
             }
 #endif
@@ -3654,7 +3886,12 @@ static int ft_emit_x87_body(const FastTemplateFields *fields, TranslationBlock *
         ft_emit_li64(&out, la_t1, 0x3fe0000000000000ULL);
         ft_emit_branch_placeholder(&out, &pos_half_fixup, FT_BRANCH_BEQ,
                                    la_t0, la_t1, &pos_half);
+#ifdef QUICKTRANS_LATU_I386
+        /* Match the old i386 path under directed rounding around zero. */
+        ft_emit_x87_call_double(&out, (void *)pow, true);
+#else
         ft_emit_x87_call_unary_double(&out, (void *)exp2);
+#endif
         FT_LA_ORI_EMIT(&out, la_t0, la_zero, 1);
         FT_LA_MOVGR2FR_D_EMIT(&out, ft_vscratch + 2, la_t0);
         FT_LA_FFINT_D_W_EMIT(&out, ft_vscratch + 2, ft_vscratch + 2);
@@ -3948,6 +4185,11 @@ static int ft_emit_x87_body(const FastTemplateFields *fields, TranslationBlock *
     case FT_X87_FXAM:
     {
         if (option_soft_fpu) {
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+            if (ft_soft_x87_examine(&out, NULL)) {
+                break;
+            }
+#endif
 #ifdef QUICKTRANS_LATU
             ft_emit_x87_helper(&out, (void *)helper_fxam_ST0_softfpu);
 #else

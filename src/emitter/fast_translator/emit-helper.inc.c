@@ -133,7 +133,8 @@ static int ft_emit_call_pcmpestrm_helper(uint32_t **out,
 static int ft_emit_fxsave_restore_helper(uint32_t **out,
                                          const FastTemplateFields *fields,
                                          target_ulong pc, bool restore);
-#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+#if (defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)) || defined(QUICKTRANS_LATU_I386)
+#define FT_HAS_XSAVE_HELPER 1
 static int ft_emit_xsave_restore_helper(uint32_t **out,
                                         const FastTemplateFields *fields,
                                         target_ulong pc);
@@ -511,15 +512,25 @@ static void ft_emit_lats_soft_fcsr_from_mxcsr(uint32_t **out, int mxcsr)
 }
 #endif
 
-static void ft_emit_fcsr_sticky_from_mxcsr(uint32_t **out, int fcsr, int mxcsr)
+static void ft_emit_fcsr_sticky_from_mxcsr(uint32_t **out, int fcsr, int mxcsr,
+                                          bool loading_mxcsr)
 {
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
     /* In hard-float LATU, FNSTSW consumes the host sticky flags. Preserve
      * pending x87 exceptions and leave SSE status in env->mxcsr. */
-    if (!option_soft_fpu) {
+    if (loading_mxcsr && !option_soft_fpu) {
         return;
     }
 #endif
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* Four MXCSR flags are contiguous. Place IE above them in FCSR
+     * and keep the hardware mapping independent of MXCSR.DE. */
+    FT_LA_BITREV_W_EMIT(out, la_t3, mxcsr);
+    FT_LA_BSTRPICK_W_EMIT(out, la_t3, la_t3, 29, 26);
+    FT_LA_BSTRPICK_W_EMIT(out, la_t4, mxcsr, 0, 0);
+    FT_LA_BSTRINS_W_EMIT(out, la_t3, la_t4, 4, 4);
+    FT_LA_BSTRINS_W_EMIT(out, fcsr, la_t3, FCSR_OFF_FLAGS_V, FCSR_OFF_FLAGS_I);
+#else
     FT_LA_BSTRINS_W_EMIT(out, fcsr, la_zero, FCSR_OFF_FLAGS_V,
                          FCSR_OFF_FLAGS_I);
     FT_LA_BSTRPICK_W_EMIT(out, la_t3, mxcsr, 0, 0);
@@ -537,9 +548,11 @@ static void ft_emit_fcsr_sticky_from_mxcsr(uint32_t **out, int fcsr, int mxcsr)
     FT_LA_BSTRPICK_W_EMIT(out, la_t3, mxcsr, 5, 5);
     FT_LA_BSTRINS_W_EMIT(out, fcsr, la_t3, FCSR_OFF_FLAGS_I,
                          FCSR_OFF_FLAGS_I);
+#endif
 }
 
-static void ft_emit_fcsr_from_mxcsr(uint32_t **out, int mxcsr)
+static void ft_emit_fcsr_from_mxcsr(uint32_t **out, int mxcsr,
+                                   bool loading_mxcsr)
 {
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
     if (option_soft_fpu) {
@@ -549,6 +562,16 @@ static void ft_emit_fcsr_from_mxcsr(uint32_t **out, int mxcsr)
 #endif
 
     FT_LA_MOVFCSR2GR_EMIT(out, la_t2, 0);
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* Reverse MXCSR masks 12..9 into bits 0..3 and put mask 7 in
+     * bit 4. FCSR uses enables, so invert the five bits together. */
+    FT_LA_BITREV_W_EMIT(out, la_t3, mxcsr);
+    FT_LA_BSTRPICK_W_EMIT(out, la_t3, la_t3, 22, 19);
+    FT_LA_BSTRPICK_W_EMIT(out, la_t4, mxcsr, 7, 7);
+    FT_LA_BSTRINS_W_EMIT(out, la_t3, la_t4, 4, 4);
+    FT_LA_XORI_EMIT(out, la_t3, la_t3, 31);
+    FT_LA_BSTRINS_W_EMIT(out, la_t2, la_t3, FCSR_OFF_EN_V, FCSR_OFF_EN_I);
+#else
     FT_LA_BSTRINS_W_EMIT(out, la_t2, la_zero, FCSR_OFF_EN_V,
                          FCSR_OFF_EN_I);
 
@@ -573,8 +596,9 @@ static void ft_emit_fcsr_from_mxcsr(uint32_t **out, int mxcsr)
     FT_LA_XORI_EMIT(out, la_t3, la_t3, 1);
     FT_LA_BSTRINS_W_EMIT(out, la_t2, la_t3, FCSR_OFF_EN_I,
                          FCSR_OFF_EN_I);
+#endif
 
-    ft_emit_fcsr_sticky_from_mxcsr(out, la_t2, mxcsr);
+    ft_emit_fcsr_sticky_from_mxcsr(out, la_t2, mxcsr, loading_mxcsr);
 
     FT_LA_BSTRPICK_W_EMIT(out, la_t3, mxcsr, 14, 13);
     FT_LA_ANDI_EMIT(out, la_t4, la_t3, 1);
@@ -628,9 +652,12 @@ static void ft_emit_lats_ras_tp_clear(uint32_t **out)
                           FT_LA_OPCODE_ST_W);
     }
 }
+#endif
+
+#if defined(CONFIG_SOFTMMU) || defined(QUICKTRANS_LATU)
 /* Match update_mxcsr_status without a host call. Always rewrite the exception
  * flags: identical MXCSR loads may follow an SSE helper that raised flags. */
-static void ft_emit_lats_mxcsr_status(uint32_t **out, int mxcsr)
+static void ft_emit_mxcsr_status(uint32_t **out, int mxcsr)
 {
     const int status = offsetof(CPUX86State, sse_status);
     const uint64_t rounding = (uint64_t)float_round_nearest_even |
@@ -668,13 +695,24 @@ static void ft_emit_lats_mxcsr_status(uint32_t **out, int mxcsr)
                      status + offsetof(float_status, flush_to_zero),
                      FT_LA_OPCODE_ST_B);
 
-    ft_emit_lats_mxcsr_hflags(out, mxcsr);
 }
 
 #endif
 
 static void ft_emit_mxcsr_flags_from_fcsr(uint32_t **out, int mxcsr)
 {
+#ifdef QUICKTRANS_LATU
+    /* Reverse the five contiguous FCSR flags. Split out invalid-operation
+     * so MXCSR's denormal-operand flag (bit 1) remains untouched. */
+    FT_LA_MOVFCSR2GR_EMIT(out, la_t2, 0);
+    FT_LA_BITREV_W_EMIT(out, la_t2, la_t2);
+    FT_LA_BSTRPICK_W_EMIT(out, la_t3, la_t2,
+                          31 - FCSR_OFF_FLAGS_V, 31 - FCSR_OFF_FLAGS_V);
+    FT_LA_BSTRPICK_W_EMIT(out, la_t2, la_t2,
+                          31 - FCSR_OFF_FLAGS_I, 31 - FCSR_OFF_FLAGS_Z);
+    FT_LA_ALSL_W_EMIT(out, la_t3, la_t2, la_t3, 1);
+    FT_LA_OR_EMIT(out, mxcsr, mxcsr, la_t3);
+#else
     FT_LA_MOVFCSR2GR_EMIT(out, la_t2, 0);
     FT_LA_BSTRPICK_W_EMIT(out, la_t3, la_t2, FCSR_OFF_FLAGS_V,
                           FCSR_OFF_FLAGS_V);
@@ -706,6 +744,7 @@ static void ft_emit_mxcsr_flags_from_fcsr(uint32_t **out, int mxcsr)
     }
 #endif
     FT_LA_OR_EMIT(out, mxcsr, mxcsr, la_t3);
+#endif
 }
 
 #ifndef QUICKTRANS_LATU
@@ -1789,6 +1828,30 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         ft_emit_cpuid_helper_epilogue(&out);
         break;
     case FT_HELPER_PCMPISTRI:
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        if (!fields->imm && fields->modrm_mod == 3 &&
+            ft_modrm_reg_index(fields) < XMM_NUM &&
+            ft_modrm_reg_index(fields) == ft_modrm_rm_index(fields)) {
+            /* Equal-any byte comparison against the same implicit string.
+             * A nonempty string matches at index zero. Either input ends
+             * early exactly when this register contains a zero byte. */
+            int src = ft_xmm(ft_modrm_reg_index(fields));
+
+            FT_LA_VPICKVE2GR_BU_EMIT(&out, la_t0, src, 0);
+            FT_LA_SLTUI_EMIT(&out, la_t0, la_t0, 1);
+            FT_LA_SLLI_D_EMIT(&out, ft_gpr(rcx_index), la_t0, 4);
+            FT_LA_ORI_EMIT(&out, la_t2, la_zero, 0x801);
+            FT_LA_MASKNEZ_EMIT(&out, la_t2, la_t2, la_t0);
+            FT_LA_VSETANYEQZ_B_EMIT(&out, 0, src);
+            FT_LA_MOVCF2GR_EMIT(&out, la_t1, 0);
+            FT_LA_SLLI_D_EMIT(&out, la_t3, la_t1, 6);
+            FT_LA_SLLI_D_EMIT(&out, la_t1, la_t1, 7);
+            FT_LA_OR_EMIT(&out, la_t2, la_t2, la_t3);
+            FT_LA_OR_EMIT(&out, la_t2, la_t2, la_t1);
+            FT_LA_X86MTFLAG_EMIT(&out, la_t2, 0x3f);
+            break;
+        }
+#endif
         if (!ft_emit_call_pcmpistri_helper(&out, fields, pc)) {
             return 0;
         }
@@ -1852,7 +1915,7 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
 #else
         ft_emit_store_env(&out, la_t1, mxcsr_offset, FT_LA_OPCODE_ST_W);
 #endif
-        ft_emit_fcsr_from_mxcsr(&out, la_t1);
+        ft_emit_fcsr_from_mxcsr(&out, la_t1, true);
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
         if (option_soft_fpu) {
             ft_emit_lats_mxcsr_hflags(&out, la_t1);
@@ -1868,16 +1931,24 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         /* Match legacy soft-FPU policy: lazy hits skip hflags too, and
          * LDMXCSR does not maintain the software SSE status fields. */
         if (!option_soft_fpu) {
-            ft_emit_lats_mxcsr_status(&out, la_t1);
+            ft_emit_mxcsr_status(&out, la_t1);
+            ft_emit_lats_mxcsr_hflags(&out, la_t1);
         }
 #else
         ft_emit_lats_nofp_helper(&out, (void *)update_mxcsr_status);
 #endif
 #else
-        ft_emit_helper_prologue(&out);
-        ft_emit_cpu_env_ptr(&out, la_a0);
-        ft_emit_host_call(&out, (void *)update_mxcsr_status, 1u << 0);
-        ft_emit_helper_epilogue(&out);
+        /* The host rounding mode was set alongside MXCSR above. Apply the
+         * remaining update_mxcsr_status stores without spilling guest state. */
+        if (ft_offset_fits_imm12(offsetof(CPUX86State, sse_status) +
+                                  sizeof(float_status) - 1)) {
+            ft_emit_mxcsr_status(&out, la_t1);
+        } else {
+            ft_emit_helper_prologue(&out);
+            ft_emit_cpu_env_ptr(&out, la_a0);
+            ft_emit_host_call(&out, (void *)update_mxcsr_status, 1u << 0);
+            ft_emit_helper_epilogue(&out);
+        }
 #endif
         break;
     }
@@ -1896,7 +1967,7 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
     case FT_HELPER_XSAVE:
     case FT_HELPER_XRSTOR:
     case FT_HELPER_XSAVEOPT:
-#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+#ifdef FT_HAS_XSAVE_HELPER
         if (!tb) {
             return 0;
         }
@@ -1911,6 +1982,7 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         if (!ft_emit_xsave_restore_helper(&out, fields, pc)) {
             return 0;
         }
+#ifdef CONFIG_SOFTMMU
         if (fields->kind == FT_HELPER_XRSTOR) {
             /* The helper restored guest r8/r9 in t0/t1 already. */
             ft_emit_lats_ras_tp_clear(&out);
@@ -1918,6 +1990,7 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
             ft_emit_tu_indirect_dispatch_exit(tb, &out, la_a4, la_a5);
             return out - code;
         }
+#endif
         break;
 #else
         return 0;
