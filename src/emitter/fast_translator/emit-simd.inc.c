@@ -4988,6 +4988,7 @@ static void ft_emit_aes_table(uint32_t **out, int reg, const void *table)
 #endif
 }
 
+#ifndef QUICKTRANS_LATU
 static bool ft_emit_aes_round_inline(uint32_t **out,
                                     const FastTemplateFields *fields,
                                     target_ulong pc, int dst)
@@ -5063,6 +5064,8 @@ static bool ft_emit_aes_round_inline(uint32_t **out,
     return true;
 }
 
+#endif
+
 static bool ft_emit_aeskeygen_inline(uint32_t **out,
                                      const FastTemplateFields *fields,
                                      target_ulong pc, int dst)
@@ -5093,7 +5096,6 @@ static bool ft_emit_aeskeygen_inline(uint32_t **out,
 #endif
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
-#include "crypto/aes.h"
 
 /* Match LATU's interleaved AES tables.  Snapshot the state before writing any
  * destination lane; the key may be the destination itself.  All guest memory
@@ -5177,6 +5179,12 @@ static int ft_emit_aes_round_template(const FastTemplateFields *fields, Translat
     if (option_vpaes) {
         return ft_emit_latu_vpaes(&out, fields, pc, dst) ? out - code : 0;
     }
+    if (fields->id == dt_X86_INS_AESDEC ||
+        fields->id == dt_X86_INS_AESDECLAST) {
+        return ft_emit_latu_aes_decrypt(&out, fields, pc, dst,
+                                        fields->id == dt_X86_INS_AESDECLAST)
+               ? out - code : 0;
+    }
 #endif
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
     if (fields->id == dt_X86_INS_AESENC ||
@@ -5239,6 +5247,34 @@ static bool ft_emit_aesimc_inline(uint32_t **out,
 }
 #endif
 
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
+    !defined(CONFIG_LATX_AVX_OPT)
+static bool ft_emit_latu_aesimc(uint32_t **out,
+                               const FastTemplateFields *fields,
+                               target_ulong pc, int dst)
+{
+    const int result = ft_xmm(dst);
+    const int table_lo = ft_vscratch;
+    const int table_hi = ft_vscratch + 1;
+    int src;
+
+    if (!ft_emit_xmmm_src(out, fields, pc, &src)) {
+        return false;
+    }
+    /* Consume a memory source before reusing the scratch vector for tables. */
+    if (src != result) {
+        FT_LA_VOR_V_EMIT(out, result, src, src);
+    }
+    ft_emit_li64(out, la_t0, (uintptr_t)&ft_vpaes_dec_tables[7]);
+    FT_LA_VLD_EMIT(out, table_lo, la_t0, 0);
+    FT_LA_VLD_EMIT(out, table_hi, la_t0, 16);
+    ft_vpaes_invmixcolumns_xtime_lsx(out, result, table_lo, table_hi,
+                                   ft_vscratch + 2, ft_vscratch + 3,
+                                   ft_vscratch + 4, ft_vscratch + 5);
+    return true;
+}
+#endif
+
 static int ft_emit_aesimc_template(const FastTemplateFields *fields, TranslationBlock *tb, target_ulong pc, uint32_t *code)
 {
     uint32_t *out = code;
@@ -5255,6 +5291,7 @@ static int ft_emit_aesimc_template(const FastTemplateFields *fields, Translation
     if (option_vpaes) {
         return ft_emit_latu_vpaes(&out, fields, pc, dst) ? out - code : 0;
     }
+    return ft_emit_latu_aesimc(&out, fields, pc, dst) ? out - code : 0;
 #endif
 #ifndef QUICKTRANS_LATU
     if (option_aes_opt & 0x10) {
@@ -5285,6 +5322,7 @@ static int ft_emit_aeskeygen_template(const FastTemplateFields *fields, Translat
     if (option_vpaes) {
         return ft_emit_latu_vpaes(&out, fields, pc, dst) ? out - code : 0;
     }
+    return ft_emit_aeskeygen_inline(&out, fields, pc, dst) ? out - code : 0;
 #endif
 #ifndef QUICKTRANS_LATU
     if (option_aes_opt & 0x20) {

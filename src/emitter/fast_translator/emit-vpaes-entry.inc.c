@@ -38,7 +38,7 @@ static void ft_vpaes_round_lsx(uint32_t **out, int dst, int key,
         }
     } else {
         FT_LA_VSHUF_B_EMIT(out, dst, dst, dst, 6);
-        ft_vpaes_invsubbytes_lsx(out, dst, 13, 8, 9, 10, 11, 12);
+        ft_vpaes_invsubbytes_lsx(out, dst, 13, 8, 9, 10, 11, 12, -1, -1);
         if (!last) {
             ft_vpaes_load_tables(out, table, 7, 2, false);
             ft_vpaes_invmixcolumns_xtime_lsx(out, dst, 0, 1, 8, 9, 10, 11);
@@ -71,6 +71,43 @@ static void ft_vpaes_round_lasx(uint32_t **out, int dst, int key,
         }
     }
     FT_LA_XVXOR_V_EMIT(out, dst, dst, key);
+}
+
+/* Use the same vector rounds with the tables loaded as needed. This keeps
+ * the low host FP registers used for guest x87 and MMX untouched. */
+static bool ft_emit_latu_aes_decrypt(uint32_t **out,
+                                     const FastTemplateFields *fields,
+                                     target_ulong pc, int dst, bool last)
+{
+    const int state = ft_xmm(dst);
+    const int zero = ft_vscratch;
+    const int t0 = ft_vscratch + 1, t1 = ft_vscratch + 2;
+    const int t2 = ft_vscratch + 3, t3 = ft_vscratch + 4;
+    const int t4 = ft_vscratch + 5, table = ft_vscratch + 6;
+    const int saved_key = ft_vscratch + 7;
+    const int base = la_t0;
+    uint32_t *code = *out;
+    int key;
+
+    if (!ft_emit_xmmm_src(&code, fields, pc, &key)) {
+        return false;
+    }
+    if (key == state || key == zero) {
+        FT_LA_VOR_V_EMIT(&code, saved_key, key, key);
+        key = saved_key;
+    }
+    ft_emit_li64(&code, base, (uintptr_t)ft_vpaes_dec_tables);
+    FT_LA_VLD_EMIT(&code, table, base, 6 * 16);
+    FT_LA_VSHUF_B_EMIT(&code, state, state, state, table);
+    ft_vpaes_invsubbytes_lsx(&code, state, zero, t0, t1, t2, t3, t4, base, table);
+    if (!last) {
+        FT_LA_VLD_EMIT(&code, t4, base, 7 * 16);
+        FT_LA_VLD_EMIT(&code, table, base, 8 * 16);
+        ft_vpaes_invmixcolumns_xtime_lsx(&code, state, t4, table, t0, t1, t2, t3);
+    }
+    FT_LA_VXOR_V_EMIT(&code, state, state, key);
+    *out = code;
+    return true;
 }
 
 static bool ft_emit_latu_vpaes(uint32_t **out,
