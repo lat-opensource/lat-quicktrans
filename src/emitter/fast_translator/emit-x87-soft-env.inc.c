@@ -301,7 +301,7 @@ static void ft_soft_env_fxrestore_fpu(uint32_t **out)
 }
 
 static void ft_soft_env_header(uint32_t **out, bool restore, bool fx, bool data32,
-                               bool compact_control)
+                               bool compact_control, bool wide)
 {
     int step = fx || !data32 ? 2 : 4;
     if (restore) {
@@ -329,8 +329,20 @@ static void ft_soft_env_header(uint32_t **out, bool restore, bool fx, bool data3
         FT_LA_ST_H_EMIT(out, la_t1, la_t4, 2);
     }
     if (fx) {
-        FT_LA_ST_D_EMIT(out, la_zero, la_t4, 8);
-        FT_LA_ST_D_EMIT(out, la_zero, la_t4, 16);
+        ft_emit_load_env(out, la_t0, offsetof(CPUX86State, fpop), FT_LA_OPCODE_LD_HU);
+        FT_LA_ST_H_EMIT(out, la_t0, la_t4, 6);
+        for (int i = 0; i < 2; ++i) {
+            ft_emit_load_env(out, la_t0, i ? offsetof(CPUX86State, fpdp) :
+                                             offsetof(CPUX86State, fpip),
+                             wide ? FT_LA_OPCODE_LD_D : FT_LA_OPCODE_LD_WU);
+            if (!wide) {
+                ft_emit_load_env(out, la_t1, i ? offsetof(CPUX86State, fpds) :
+                                                 offsetof(CPUX86State, fpcs),
+                                 FT_LA_OPCODE_LD_HU);
+                FT_LA_BSTRINS_D_EMIT(out, la_t0, la_t1, 47, 32);
+            }
+            FT_LA_ST_D_EMIT(out, la_t0, la_t4, 8 + i * 8);
+        }
     } else {
         const int offsets[] = {offsetof(CPUX86State, fpip), offsetof(CPUX86State, fpcs),
                                offsetof(CPUX86State, fpdp), offsetof(CPUX86State, fpds)};
@@ -428,7 +440,7 @@ static bool ft_emit_soft_environment(uint32_t **out, const FastTemplateFields *f
         ft_soft_env_guard(out, s, FT_BRANCH_BNE, la_t0, la_zero);
         ft_soft_env_fxrestore_fpu(out);
     } else {
-        ft_soft_env_header(out, restore, fx, data32, format == 1);
+        ft_soft_env_header(out, restore, fx, data32, format == 1, ft_rex_w(f));
         if (format) ft_soft_env_regs(out, restore, fx, fx ? 32 : 14 << data32);
     }
     if (fx) {

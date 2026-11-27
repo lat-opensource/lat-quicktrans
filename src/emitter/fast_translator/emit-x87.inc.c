@@ -16,6 +16,12 @@ static int ft_emit_emms_template(const FastTemplateFields *fields, TranslationBl
     ft_emit_store_env(&out, la_t0, lsenv_offset_of_tag_word(lsenv),
                       FT_LA_OPCODE_ST_D);
     ft_emit_leave_mmx(&out);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    ft_emit_store_env(&out, la_zero, lsenv_offset_of_top(lsenv), FT_LA_OPCODE_ST_W);
+    if (!option_soft_fpu) {
+        FT_LA_X86MTTOP_EMIT(&out, 0);
+    }
+#endif
     return (out - code);
 }
 
@@ -929,10 +935,111 @@ static void ft_emit_x87_helper(uint32_t **out, void *func)
     ft_emit_x87_helper_epilogue(out);
 }
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && LDBL_MANT_DIG == 113
+#include <fenv.h>
+
+/* On LoongArch long double is IEEE binary128. Keep libm flags private:
+ * x87 reports through its own status word, independently of SSE MXCSR. */
+static long double ft_x87_widen(floatx80 x, float_status *status)
+{
+    float128 bits = floatx80_to_float128(x, status);
+    long double wide;
+    QEMU_BUILD_BUG_ON(sizeof(wide) != sizeof(bits));
+    memcpy(&wide, &bits, sizeof(bits));
+    return wide;
+}
+
+static floatx80 ft_x87_narrow(long double wide, float_status *status)
+{
+    float128 bits;
+    memcpy(&bits, &wide, sizeof(bits));
+    return float128_to_floatx80(bits, status);
+}
+
+static void ft_x87_trig(CPUX86State *env, int kind)
+{
+    int top = env->fpstt, next = (top + 1) & 7;
+    floatx80 input = env->fpregs[top].d;
+    int exponent = input.high & 0x7fff;
+    bool push = kind == FT_X87_FSINCOS || kind == FT_X87_FPTAN;
+    bool atan_op = kind == FT_X87_FPATAN;
+    bool ordinary = !env->fptags[top] && exponent && exponent < 0x403e &&
+                    (input.low >> 63) && (env->fpuc & 63) == 63;
+    if (atan_op) {
+        floatx80 y = env->fpregs[next].d;
+        ordinary &= !env->fptags[next] && (y.high & 0x7fff) != 0 &&
+                    (y.high & 0x7fff) < 0x7fff && (y.low >> 63);
+    }
+    if (!ordinary || (push && !env->fptags[(top - 1) & 7])) {
+        fenv_t saved;
+        feholdexcept(&saved);
+        switch (kind) {
+        case FT_X87_FSIN: ft_x87_helper_fsin(env); break;
+        case FT_X87_FCOS: ft_x87_helper_fcos(env); break;
+        case FT_X87_FPTAN: ft_x87_helper_fptan(env); break;
+        case FT_X87_FSINCOS: ft_x87_helper_fsincos(env); break;
+        default: ft_x87_helper_fpatan(env); break;
+        }
+        fesetenv(&saved);
+        return;
+    }
+    float_status status = env->fp_status;
+    set_float_exception_flags(0, &status);
+    status.floatx80_rounding_precision = floatx80_precision_x;
+    fenv_t saved;
+    feholdexcept(&saved);
+    fesetround(FE_TONEAREST);
+    long double x = ft_x87_widen(input, &status);
+    long double result;
+    if (atan_op) {
+        result = atan2l(ft_x87_widen(env->fpregs[next].d, &status), x);
+    } else if (kind == FT_X87_FCOS) {
+        result = cosl(x);
+    } else if (kind == FT_X87_FPTAN) {
+        result = tanl(x);
+    } else {
+        result = sinl(x);
+    }
+    floatx80 rounded = ft_x87_narrow(result, &status);
+    env->fpregs[atan_op ? next : top].d = rounded;
+    if (atan_op) {
+        helper_fpop(env);
+    } else if (push) {
+        helper_fpush(env);
+        if (kind == FT_X87_FSINCOS) {
+            result = cosl(x);
+            rounded = ft_x87_narrow(result, &status);
+            env->fpregs[env->fpstt].d = rounded;
+        } else {
+            env->fpregs[env->fpstt].d = floatx80_one;
+        }
+    }
+    bool up = fabsl(ft_x87_widen(rounded, &status)) > fabsl(result);
+    fesetenv(&saved);
+    env->fpus = (env->fpus & ~0x600) | (up ? 0x200 : 0) | 0x20;
+    float_raise(float_flag_inexact, &env->fp_status);
+}
+#endif
+
 /* LATS fast mode intentionally follows legacy stack/special-value policy. */
 static void ft_emit_x87_complex_helper(uint32_t **out, void *checked, void *legacy)
 {
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+#if LDBL_MANT_DIG == 113
+    int trig = legacy == (void *)helper_fsin ? FT_X87_FSIN :
+               legacy == (void *)helper_fcos ? FT_X87_FCOS :
+               legacy == (void *)helper_fsincos ? FT_X87_FSINCOS :
+               legacy == (void *)helper_fptan ? FT_X87_FPTAN :
+               legacy == (void *)helper_fpatan ? FT_X87_FPATAN : 0;
+    if (trig) {
+        bool context = ft_emit_default_helper_prologue(out, false);
+        ft_emit_cpu_env_ptr(out, la_a0);
+        ft_emit_li32(out, la_a1, trig);
+        ft_emit_default_helper_call(out, (void *)ft_x87_trig, 1u << 0, context);
+        ft_emit_default_helper_epilogue(out, context, false);
+        return;
+    }
+#endif
     if (option_soft_fpu && option_soft_fpu_fast) {
         if (legacy == (void *)helper_fsincos) {
             /* libm sin/cos can clobber vector lanes. Unlike the legacy nofp
@@ -953,6 +1060,15 @@ static void ft_emit_x87_complex_helper(uint32_t **out, void *checked, void *lega
 }
 
 #include "emit-x87-soft-env.inc.c"
+
+static void *ft_fxsave_target(const FastTemplateFields *fields)
+{
+#if defined(LATX_HAS_FXSAVE64) && defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    return ft_rex_w(fields) ? (void *)latx_fxsave64 : (void *)latx_fxsave32;
+#else
+    return (void *)helper_fxsave;
+#endif
+}
 
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
 /* The static context preserves a2 and the guest FCSR. Keep MXCSR handling
@@ -986,7 +1102,7 @@ static bool ft_emit_x87_fx_fallback(uint32_t **out,
     ft_emit_cpu_env_ptr(out, la_a0);
     /* a1 is a guest virtual address, not a host pointer. */
     ft_emit_default_helper_call(out, restore ? (void *)helper_fxrstor
-                                            : (void *)helper_fxsave,
+                                            : ft_fxsave_target(fields),
                                 1u << 0, context);
     if (restore) {
         ft_emit_load_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_LD_WU);
@@ -1124,7 +1240,7 @@ static int ft_emit_fxsave_restore_helper(uint32_t **out,
     }
     ft_emit_cpu_env_ptr(out, la_a0);
     ft_emit_host_call(out, restore ? (void *)helper_fxrstor
-                                   : (void *)helper_fxsave,
+                                   : ft_fxsave_target(fields),
                       1u << 0);
 
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
@@ -2113,7 +2229,7 @@ static bool ft_emit_x87_soft_binary_mem(uint32_t **out,
     FastBranchFixup empty, finish;
 #else
     const int env_reg = la_s0;
-    const unsigned fast_options = option_soft_fpu_fast;
+    const unsigned fast_options = integer && op >= 6 ? 0 : option_soft_fpu_fast;
 #endif
     bool fast = (fast_options & masks[integer][op]) &&
         ft_offset_fits_imm12(fp + 8) && ft_offset_fits_imm12(top);
@@ -2899,7 +3015,7 @@ static bool ft_emit_x87_integer_fallback(uint32_t **out,
 }
 #endif
 
-static int ft_emit_x87_template(const FastTemplateFields *fields, TranslationBlock *tb, target_ulong pc, uint32_t *code)
+static int ft_emit_x87_body(const FastTemplateFields *fields, TranslationBlock *tb, target_ulong pc, uint32_t *code)
 {
     uint32_t *out = code;
     bool top_unchanged = false;
@@ -5140,4 +5256,28 @@ static int ft_emit_x87_template(const FastTemplateFields *fields, TranslationBlo
     }
 
     return (out - code);
+}
+
+static int ft_emit_x87_template(const FastTemplateFields *fields,
+                                TranslationBlock *tb, target_ulong pc,
+                                uint32_t *code)
+{
+    int size = ft_emit_x87_body(fields, tb, pc, code);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (size <= 0 || fields->opcode0 < 0xd8 || fields->opcode0 > 0xdf) {
+        return size;
+    }
+    switch (fields->id) {
+    case dt_X86_INS_FNCLEX: case dt_X86_INS_FNINIT: case dt_X86_INS_FLDCW:
+    case dt_X86_INS_FNSTCW: case dt_X86_INS_FNSTSW: case dt_X86_INS_FNSTENV:
+    case dt_X86_INS_FLDENV: case dt_X86_INS_FRSTOR: case dt_X86_INS_FNSAVE:
+        return size;
+    }
+    uint32_t *out = code + size;
+    ft_emit_li64(&out, la_t0, pc);
+    ft_emit_store_env(&out, la_t0, offsetof(CPUX86State, fpip),
+                      FT_LA_OPCODE_ST_D);
+    size = out - code;
+#endif
+    return size;
 }
