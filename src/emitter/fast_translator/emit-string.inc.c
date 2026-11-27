@@ -721,24 +721,6 @@ static bool ft_string_is_ins(int id)
            id == dt_X86_INS_INSD;
 }
 
-#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
-static void ft_emit_string_io_spill(uint32_t **out, int reg, bool store,
-                                    bool host_context)
-{
-    if (!host_context) {
-        ft_emit_host_stack_begin(out);
-    }
-    if (store) {
-        FT_LA_ST_D_EMIT(out, reg, la_sp, 0);
-    } else {
-        FT_LA_LD_D_EMIT(out, reg, la_sp, 0);
-    }
-    if (!host_context) {
-        ft_emit_host_stack_end(out);
-    }
-}
-#endif
-
 static int ft_emit_string_io_template(const FastTemplateFields *fields,
                                       TranslationBlock *tb, target_ulong pc,
                                       uint32_t *code)
@@ -750,6 +732,9 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
     bool rep = fields->prefix0 == dt_X86_PREFIX_REP ||
                fields->prefix0 == dt_X86_PREFIX_REPNE;
     bool static_context;
+    /* The static helper prologue can change SP. Stage the port value in
+     * per-vCPU scratch across the transition in either direction. */
+    const int io_value = offsetof(CPUX86State, tmparea[0]);
     int bytes;
     FastBranchLabel loop = { 0 };
     FastBranchLabel cleanup = { 0 };
@@ -771,10 +756,6 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
         ft_emit_io_check(&out, fields, tb, bytes, static_context);
         ft_emit_nofp_helper_epilogue(&out, static_context);
     }
-
-    ft_emit_host_stack_begin(&out);
-    FT_LA_ADDI_D_EMIT(&out, la_sp, la_sp, -16);
-    ft_emit_host_stack_end(&out);
 
     if (rep) {
         int count = ft_gpr(rcx_index);
@@ -821,7 +802,7 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
             return 0;
         }
         ft_emit_string_load_bytes(&out, la_t0, la_t3, bytes);
-        ft_emit_string_io_spill(&out, la_t0, true, false);
+        ft_emit_store_env(&out, la_t0, io_value, FT_LA_OPCODE_ST_D);
     }
 
     static_context = ft_emit_nofp_helper_prologue(&out);
@@ -832,7 +813,7 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
     ft_emit_cpu_env_ptr(&out, la_a0);
     ft_emit_io_port_arg(&out, fields);
     if (!is_in) {
-        ft_emit_string_io_spill(&out, la_a2, false, static_context);
+        ft_emit_load_env(&out, la_a2, io_value, FT_LA_OPCODE_LD_D);
     }
     ft_emit_default_helper_call(&out,
                                 is_in ? ft_io_in_helper(bytes) :
@@ -840,13 +821,13 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
                                 1u << 0, static_context);
     ft_emit_io_can_do(&out, tb, false);
     if (is_in) {
-        ft_emit_string_io_spill(&out, la_a0, true, static_context);
+        ft_emit_store_env(&out, la_a0, io_value, FT_LA_OPCODE_ST_D);
     }
     ft_emit_io_breakpoint(&out, fields, tb, pc, bytes, static_context);
     ft_emit_nofp_helper_epilogue(&out, static_context);
 
     if (is_in) {
-        ft_emit_string_io_spill(&out, la_t0, false, false);
+        ft_emit_load_env(&out, la_t0, io_value, FT_LA_OPCODE_LD_D);
         if (!ft_emit_string_addr(&out, la_t4, ft_gpr(rdi_index),
                                   es_index, fields->addr32) ||
             !ft_emit_store_addr_bytes(&out, fields->address, la_t4, 0,
@@ -879,9 +860,6 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
 #endif
     }
 
-    ft_emit_host_stack_begin(&out);
-    FT_LA_ADDI_D_EMIT(&out, la_sp, la_sp, 16);
-    ft_emit_host_stack_end(&out);
 #else
     (void)fields;
     (void)tb;
