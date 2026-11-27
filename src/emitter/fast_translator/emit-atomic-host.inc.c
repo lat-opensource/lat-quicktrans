@@ -147,9 +147,124 @@ static void ft_emit_llsc_atomic(uint32_t **out, const FastTemplateFields *f,
 }
 #endif
 
+static bool ft_is_serial_lock(const FastTemplateFields *fields)
+{
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    return fields->atomic_no_barrier && fields->prefix0 == dt_X86_PREFIX_LOCK;
+#else
+    return false;
+#endif
+}
+
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+/* Only the serial primary path may split a locked operation. Keep both
+ * accesses at the guest operand width and publish flags after the store. */
+static void ft_serial_lock_load(uint32_t **out, int width, int old, int addr)
+{
+    switch (width) {
+    case 8: FT_LA_LD_BU_EMIT(out, old, addr, 0); break;
+    case 16: FT_LA_LD_HU_EMIT(out, old, addr, 0); break;
+    case 32: FT_LA_LD_WU_EMIT(out, old, addr, 0); break;
+    case 64: FT_LA_LD_D_EMIT(out, old, addr, 0); break;
+    default: g_assert_not_reached();
+    }
+}
+
+static void ft_serial_lock_store(uint32_t **out, int width, int result, int addr)
+{
+    switch (width) {
+    case 8: FT_LA_ST_B_EMIT(out, result, addr, 0); break;
+    case 16: FT_LA_ST_H_EMIT(out, result, addr, 0); break;
+    case 32: FT_LA_ST_W_EMIT(out, result, addr, 0); break;
+    case 64: FT_LA_ST_D_EMIT(out, result, addr, 0); break;
+    default: g_assert_not_reached();
+    }
+}
+
+static int ft_rmw_width(uint32_t opcode)
+{
+    switch (opcode) {
+    case FT_LA_OPCODE_AMADD_DB_B:
+    case FT_LA_OPCODE_AMCAS_DB_B:
+    case FT_LA_OPCODE_AMSWAP_DB_B:
+        return 8;
+    case FT_LA_OPCODE_AMADD_DB_H:
+    case FT_LA_OPCODE_AMCAS_DB_H:
+    case FT_LA_OPCODE_AMSWAP_DB_H:
+        return 16;
+    case FT_LA_OPCODE_AMADD_DB_W:
+    case FT_LA_OPCODE_AMCAS_DB_W:
+    case FT_LA_OPCODE_AMSWAP_DB_W:
+        return 32;
+    case FT_LA_OPCODE_AMADD_DB_D:
+    case FT_LA_OPCODE_AMCAS_DB_D:
+    case FT_LA_OPCODE_AMSWAP_DB_D:
+        return 64;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static void ft_retry_unaligned_rmw(CPUX86State *env)
+{
+    cpu_loop_exit_atomic(env_cpu(env), GETPC());
+}
+#endif
+
 static void ft_emit_atomic_op(uint32_t **out, const FastTemplateFields *fields,
                               uint32_t opcode, int rd, int value, int addr)
 {
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    bool locked = fields->prefix0 == dt_X86_PREFIX_LOCK ||
+                  fields->id == dt_X86_INS_XCHG;
+    if (fields->atomic_no_barrier || (!locked &&
+        (fields->id == dt_X86_INS_XADD || fields->id == dt_X86_INS_CMPXCHG))) {
+        /* Unlocked operations may split the access even in parallel mode. Keep
+         * rd and all guest registers intact until the write has completed. */
+        int width = ft_rmw_width(opcode);
+        const int old = la_a0, result = la_a1;
+        if (locked) {
+            FT_LA_DBAR_EMIT(out, 0);
+        }
+        ft_serial_lock_load(out, width, old, addr);
+        if (fields->id == dt_X86_INS_CMPXCHG) {
+            /* The caller passes a width-truncated accumulator in rd. On a
+             * mismatch x86 still writes the original value to memory. */
+            FT_LA_OR_EMIT(out, result, old, la_zero);
+            FT_LA_BNE_EMIT(out, old, rd, 2);
+            FT_LA_OR_EMIT(out, result, value, la_zero);
+        } else if (fields->id == dt_X86_INS_XCHG) {
+            FT_LA_OR_EMIT(out, result, value, la_zero);
+        } else {
+            FT_LA_ADD_D_EMIT(out, result, old, value);
+        }
+        ft_serial_lock_store(out, width, result, addr);
+        if (locked) {
+            FT_LA_DBAR_EMIT(out, 0);
+        }
+        FT_LA_OR_EMIT(out, rd, old, la_zero);
+        return;
+    }
+
+    if (!option_fast_atomic && ft_system_serial_rmw(fields)) {
+        int width = ft_rmw_width(opcode);
+        if (width > 8) {
+            /* An unaligned AM access cannot use the checked HAMT sequence.
+             * Restart at this guest instruction while other CPUs are stopped. */
+            FastBranchLabel aligned = { 0 };
+            FastBranchFixup fix;
+            FT_LA_ANDI_EMIT(out, la_a0, addr, width / 8 - 1);
+            ft_emit_branch_placeholder(out, &fix, FT_BRANCH_BEQ, la_a0,
+                                       la_zero, &aligned);
+            bool context = ft_emit_nofp_helper_prologue(out);
+            ft_emit_cpu_env_ptr(out, la_a0);
+            ft_emit_default_helper_call(out, (void *)ft_retry_unaligned_rmw,
+                                        1u, context);
+            ft_bind_branch_label(&aligned, *out);
+            ft_resolve_branch_fixup(&fix);
+        }
+    }
+#endif
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
     if (!have_am()) {
         int bits;

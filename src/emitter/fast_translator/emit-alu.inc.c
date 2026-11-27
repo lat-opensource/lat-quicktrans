@@ -410,6 +410,59 @@ static bool ft_emit_locked_alu(uint32_t **out,
         return false;
     }
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (fields->atomic_no_barrier) {
+        int width = fields->alu_width;
+        FastAluOp op = fields->alu_op;
+        const int lhs = la_a0, result = la_a1;
+        if (op == FT_ALU_ADD) {
+            FT_LA_DBAR_EMIT(out, 0);
+        }
+        ft_serial_lock_load(out, width, lhs, addr);
+        ft_emit_raw(out, ft_gpr3(ft_alu_data_op(op, width), result, lhs, rhs));
+        ft_serial_lock_store(out, width, result, addr);
+        if (op == FT_ALU_ADD) {
+            FT_LA_DBAR_EMIT(out, 0);
+        }
+        if (!ft_emit_alu_flag(out, fields, op, width, lhs, rhs)) {
+            return false;
+        }
+        if (op == FT_ALU_SBB && !fields->skip_flags) {
+            FT_LA_XOR_EMIT(out, la_t4, lhs, rhs);
+            FT_LA_XOR_EMIT(out, la_t4, la_t4, result);
+            FT_LA_ANDI_EMIT(out, la_t4, la_t4, 0x10);
+            FT_LA_X86MTFLAG_EMIT(out, la_t4, AF_USEDEF_BIT);
+        }
+        return true;
+    }
+    if (fields->alu_op != FT_ALU_ADD) {
+        FastAluOp op = fields->alu_op;
+        int width = fields->alu_width;
+        enum FtLockUpdate update = op == FT_ALU_AND ? FT_LOCK_AND :
+            op == FT_ALU_OR ? FT_LOCK_OR : op == FT_ALU_XOR ? FT_LOCK_XOR : FT_LOCK_ADD;
+        FT_LA_OR_EMIT(out, la_t4, addr, la_zero);
+        FT_LA_OR_EMIT(out, la_t1, rhs, la_zero);
+        if (op == FT_ALU_ADC || op == FT_ALU_SBB) {
+            ft_emit_raw(out, ft_gpr3(ft_alu_data_op(op, width), la_t2, la_zero, la_t1));
+        } else if (op == FT_ALU_SUB) {
+            FT_LA_SUB_D_EMIT(out, la_t2, la_zero, la_t1);
+        } else {
+            FT_LA_OR_EMIT(out, la_t2, la_t1, la_zero);
+        }
+        ft_emit_lock_update(out, fields, width, update);
+        if (op == FT_ALU_SBB && !fields->skip_flags) {
+            ft_emit_raw(out, ft_gpr3(ft_alu_data_op(op, width), la_t2, la_t3, la_t1));
+        }
+        ft_emit_alu_flag(out, fields, op, width, la_t3, la_t1);
+        if (op == FT_ALU_SBB && !fields->skip_flags) {
+            FT_LA_XOR_EMIT(out, la_t2, la_t2, la_t3);
+            FT_LA_XOR_EMIT(out, la_t2, la_t2, la_t1);
+            FT_LA_ANDI_EMIT(out, la_t2, la_t2, 0x10);
+            FT_LA_X86MTFLAG_EMIT(out, la_t2, AF_USEDEF_BIT);
+        }
+        return true;
+    }
+#endif
     if (small_logic) {
         FastBranchLabel retry = { 0 };
         FastBranchLabel done = { 0 };

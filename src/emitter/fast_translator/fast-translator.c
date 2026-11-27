@@ -124,6 +124,8 @@ bool latx_fast_translate_sample_for_bench(CPUArchState *env,
 #include "accel/tcg/tb-hash.h"
 #include "latx-intb-sys.h"
 #include "latx-sys-hamt.h"
+#include "host/cpuinfo.h"
+#include "exec/exec-all.h"
 #endif
 #include "latx-misc.h"
 #include "latx-ras.h"
@@ -398,6 +400,48 @@ static void ft_set_insn_end_off(int index, int end_off)
     tcg_ctx->gen_insn_end_off[index] = end_off;
 }
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+static bool ft_system_serial_rmw(const FastTemplateFields *fields)
+{
+    if (fields->modrm < 0 || fields->modrm_mod == 3) {
+        return false;
+    }
+    switch (fields->id) {
+    case dt_X86_INS_XCHG:
+    case dt_X86_INS_XADD:
+    case dt_X86_INS_CMPXCHG:
+        return true;
+    case dt_X86_INS_ADC:
+    case dt_X86_INS_SUB:
+    case dt_X86_INS_SBB:
+    case dt_X86_INS_AND:
+    case dt_X86_INS_OR:
+    case dt_X86_INS_XOR:
+    case dt_X86_INS_INC:
+    case dt_X86_INS_DEC:
+    case dt_X86_INS_NOT:
+    case dt_X86_INS_NEG:
+    case dt_X86_INS_BTC:
+    case dt_X86_INS_BTR:
+    case dt_X86_INS_BTS:
+    case dt_X86_INS_ADD:
+        return fields->prefix0 == dt_X86_PREFIX_LOCK;
+    default:
+        return false;
+    }
+}
+#endif
+
+static bool ft_block_serial_rmw(const TranslationBlock *tb,
+                                const FastTemplateFields *fields)
+{
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    return tb && !(tb_cflags(tb) & CF_PARALLEL) && ft_system_serial_rmw(fields);
+#else
+    return false;
+#endif
+}
+
 static bool ft_system_primary_insn_supported(TranslationBlock *tb,
                                              const FastTemplateFields *fields)
 {
@@ -405,21 +449,19 @@ static bool ft_system_primary_insn_supported(TranslationBlock *tb,
     if (!tb || (tb_cflags(tb) & CF_PARALLEL)) {
         return true;
     }
-    /* Serial blocks cannot retry a host atomic in an exclusive step. */
+    if ((tb_cflags(tb) & CF_COUNT_MASK) == 1 &&
+        cpu_in_exclusive_context(current_cpu)) {
+        return ft_system_serial_rmw(fields);
+    }
+    if (fields->kind == FT_CMPXCHG8B || fields->kind == FT_CMPXCHG16B) {
+        return true; /* The serial emitter uses the non-atomic memory helper. */
+    }
+    if (ft_system_serial_rmw(fields)) {
+        return true;
+    }
+    /* Other locked operations can still request an exclusive retry. */
     if (fields->prefix0 == dt_X86_PREFIX_LOCK) {
         return false;
-    }
-    if (fields->modrm >= 0 && fields->modrm_mod != 3) {
-        switch (fields->id) {
-        case dt_X86_INS_XCHG:
-        case dt_X86_INS_XADD:
-        case dt_X86_INS_CMPXCHG:
-        case dt_X86_INS_CMPXCHG8B:
-        case dt_X86_INS_CMPXCHG16B:
-            return false;
-        default:
-            break;
-        }
     }
 #else
     (void)tb;
@@ -1246,6 +1288,7 @@ static int ft_pattern_cc(const FastTemplateFields *f)
 #include "emit-lats-instptn.inc.c"
 #endif
 #include "emit-atomic-host.inc.c"
+#include "emit-lats-lock.inc.c"
 #include "emit-alu.inc.c"
 
 #include "emit-bit.inc.c"
@@ -1849,7 +1892,7 @@ static bool latx_fast_translate_sample_for_bench_impl(CPUArchState *env,
     fields->skip_flags = false;
     fields->omit_zext32 = false;
     fields->scalar_direct_dst = false;
-    fields->atomic_no_barrier = false;
+    fields->atomic_no_barrier = ft_block_serial_rmw(tb, fields);
     if (detail_stats) {
         stats->field_ns += ft_bench_now_ns() - stage_start;
     }
@@ -4212,8 +4255,8 @@ bool latx_fast_translate_tu_tb_cached(CPUArchState *env,
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && defined(HAMT_HAS_DMW_DA)
         ft_requires_da_helper = false;
 #endif
-        /* TU metadata may outlive the CPU thread state used to decode it. */
-        fields->atomic_no_barrier = false;
+        /* Use the block selected for emission, independent of its decode thread. */
+        fields->atomic_no_barrier = ft_block_serial_rmw(tb, fields);
         fields->omit_zext32 = false;
         fields->scalar_direct_dst = false;
 
