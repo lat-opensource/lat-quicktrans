@@ -1536,6 +1536,14 @@ static int ft_emit_shld_shrd_template(const FastTemplateFields *fields, Translat
         FT_LA_BSTRPICK_D_EMIT(&out, la_t3, ft_gpr(rcx_index), 7, 0);
         FT_LA_ANDI_EMIT(&out, la_t4, la_t3, mask);
 #endif
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (!is_mem && width == 32) {
+            /* The zero-count branch skips writeback. Clear the upper half
+             * after capturing both operands and CL, including aliases. */
+            int dst = ft_gpr(ft_modrm_rm_index(fields));
+            FT_LA_BSTRPICK_D_EMIT(&out, dst, dst, 31, 0);
+        }
+#endif
         count_zero_branch = out;
         FT_LA_BEQ_EMIT(&out, la_t4, la_zero, 0);
         FT_LA_ADDI_D_EMIT(&out, la_t3, la_zero, width);
