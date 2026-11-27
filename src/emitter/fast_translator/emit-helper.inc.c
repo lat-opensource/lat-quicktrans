@@ -3123,6 +3123,220 @@ static int ft_emit_call_xmm_helper_imm(uint32_t **out, void *func,
 }
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(TARGET_X86_64) && !defined(QUICKTRANS_LATU_I386)
+/* For a positive equal-any comparison, an implicit string ends at its
+ * first zero element. Compare each valid left element against all right
+ * lanes, then discard lanes at and past the first right terminator. */
+static int ft_emit_latu_pcmpistr_any(uint32_t **out,
+                                     const FastTemplateFields *fields,
+                                     target_ulong pc, bool index_result)
+{
+    uint32_t *start = *out, *cursor = start, *loop, *empty;
+    bool words = fields->imm & 1;
+    int left = ft_xmm(ft_modrm_reg_index(fields));
+    int right = ft_vscratch + 2;
+    int equal = ft_vscratch, hits = ft_vscratch + 1;
+
+    if (fields->modrm_mod == 3) {
+        right = ft_xmm(ft_modrm_rm_index(fields));
+    } else {
+        int addr;
+        uint32_t *address_end = start;
+        if (!ft_emit_rip_or_mem_addr(&address_end, fields, pc, &addr)) {
+            *out = address_end;
+            return 0;
+        }
+        cursor = address_end;
+        FT_LA_VLD_EMIT(&cursor, right, addr, ft_mem_access_offset(fields, addr));
+    }
+    if (words) {
+        FT_LA_VSEQI_H_EMIT(&cursor, equal, left, 0);
+        FT_LA_VMSKLTZ_H_EMIT(&cursor, equal, equal);
+        FT_LA_VSEQI_H_EMIT(&cursor, hits, right, 0);
+        FT_LA_VMSKLTZ_H_EMIT(&cursor, hits, hits);
+    } else {
+        FT_LA_VSEQI_B_EMIT(&cursor, equal, left, 0);
+        FT_LA_VMSKLTZ_B_EMIT(&cursor, equal, equal);
+        FT_LA_VSEQI_B_EMIT(&cursor, hits, right, 0);
+        FT_LA_VMSKLTZ_B_EMIT(&cursor, hits, hits);
+    }
+    FT_LA_VPICKVE2GR_WU_EMIT(&cursor, la_t0, equal, 0);
+    FT_LA_VPICKVE2GR_WU_EMIT(&cursor, la_t1, hits, 0);
+    FT_LA_SLTU_EMIT(&cursor, la_t2, la_zero, la_t0);
+    FT_LA_SLTU_EMIT(&cursor, la_t3, la_zero, la_t1);
+    FT_LA_SLLI_D_EMIT(&cursor, la_t2, la_t2, 7);
+    FT_LA_SLLI_D_EMIT(&cursor, la_t3, la_t3, 6);
+    FT_LA_OR_EMIT(&cursor, la_t2, la_t2, la_t3);
+    FT_LA_ADDI_D_EMIT(&cursor, la_t3, la_t1, -1);
+    FT_LA_ANDN_EMIT(&cursor, la_t3, la_t3, la_t1);
+
+    if (words) {
+        FT_LA_ORI_EMIT(&cursor, la_t4, la_zero, 0x100);
+    } else {
+        FT_LA_LU12I_W_EMIT(&cursor, la_t4, 16);
+    }
+    FT_LA_OR_EMIT(&cursor, la_t0, la_t0, la_t4);
+    FT_LA_CTZ_W_EMIT(&cursor, la_t0, la_t0);
+    FT_LA_VXOR_V_EMIT(&cursor, hits, hits, hits);
+    empty = cursor;
+    FT_LA_BEQZ_EMIT(&cursor, la_t0, 0);
+    loop = cursor;
+    FT_LA_ADDI_D_EMIT(&cursor, la_t0, la_t0, -1);
+    if (words) {
+        FT_LA_VREPLVE_H_EMIT(&cursor, equal, left, la_t0);
+        FT_LA_VSEQ_H_EMIT(&cursor, equal, equal, right);
+    } else {
+        FT_LA_VREPLVE_B_EMIT(&cursor, equal, left, la_t0);
+        FT_LA_VSEQ_B_EMIT(&cursor, equal, equal, right);
+    }
+    FT_LA_VOR_V_EMIT(&cursor, hits, hits, equal);
+    FT_LA_BNEZ_EMIT(&cursor, la_t0, loop - cursor);
+    *empty = FT_LA_BEQZ(la_t0, cursor - empty);
+
+    if (words) {
+        FT_LA_VMSKLTZ_H_EMIT(&cursor, hits, hits);
+    } else {
+        FT_LA_VMSKLTZ_B_EMIT(&cursor, hits, hits);
+    }
+    FT_LA_VPICKVE2GR_WU_EMIT(&cursor, la_t0, hits, 0);
+    FT_LA_AND_EMIT(&cursor, la_t0, la_t0, la_t3);
+    FT_LA_SLTU_EMIT(&cursor, la_t1, la_zero, la_t0);
+    FT_LA_OR_EMIT(&cursor, la_t2, la_t2, la_t1);
+    FT_LA_ANDI_EMIT(&cursor, la_t1, la_t0, 1);
+    FT_LA_SLLI_D_EMIT(&cursor, la_t1, la_t1, 11);
+    FT_LA_OR_EMIT(&cursor, la_t2, la_t2, la_t1);
+    FT_LA_X86MTFLAG_EMIT(&cursor, la_t2, 0x3f);
+    if (index_result) {
+        FT_LA_OR_EMIT(&cursor, la_t0, la_t0, la_t4);
+        FT_LA_CTZ_W_EMIT(&cursor, ft_gpr(rcx_index), la_t0);
+    } else {
+        FT_LA_VXOR_V_EMIT(&cursor, ft_xmm(0), ft_xmm(0), ft_xmm(0));
+        FT_LA_VINSGR2VR_W_EMIT(&cursor, ft_xmm(0), la_t0, 0);
+    }
+    *out = cursor;
+    return cursor - start;
+}
+#endif
+
+#if defined(TARGET_X86_64) && !defined(QUICKTRANS_LATU_I386)
+/* Equal-any with explicit signed 32-bit element counts. Each valid element of
+ * the left operand is tested against the right-hand lanes at once. */
+static int ft_emit_latu_pcmpestr_equal_any(uint32_t **out,
+                                           const FastTemplateFields *fields,
+                                           target_ulong pc, bool index_result)
+{
+    uint32_t *start = *out, *cursor = start, *skip_empty, *loop;
+    bool words = fields->imm & 1;
+    bool self_mask = option_soft_fpu && !words && !index_result && fields->modrm_mod == 3 &&
+                     ft_modrm_reg_index(fields) == ft_modrm_rm_index(fields);
+    uint32_t *whole_left, *right_prefix;
+    int lanes = words ? 8 : 16;
+    int left = ft_xmm(ft_modrm_reg_index(fields));
+    int right = ft_vscratch + 2;
+    int equal = ft_vscratch, any = ft_vscratch + 1;
+
+    if (fields->modrm_mod == 3) {
+        right = ft_xmm(ft_modrm_rm_index(fields));
+    } else {
+        int addr;
+        uint32_t *address_end = start;
+        if (!ft_emit_rip_or_mem_addr(&address_end, fields, pc, &addr)) {
+            *out = address_end;
+            return 0;
+        }
+        cursor = address_end;
+        /* The full guest memory operand is read even at zero length. */
+        FT_LA_VLD_EMIT(&cursor, right, addr, ft_mem_access_offset(fields, addr));
+    }
+
+    FT_LA_SRAI_W_EMIT(&cursor, la_t4, ft_gpr(rax_index), 31);
+    FT_LA_XOR_EMIT(&cursor, la_t0, ft_gpr(rax_index), la_t4);
+    FT_LA_SUB_W_EMIT(&cursor, la_t0, la_t0, la_t4);
+    FT_LA_SRAI_W_EMIT(&cursor, la_t4, ft_gpr(rdx_index), 31);
+    FT_LA_XOR_EMIT(&cursor, la_t1, ft_gpr(rdx_index), la_t4);
+    FT_LA_SUB_W_EMIT(&cursor, la_t1, la_t1, la_t4);
+
+    FT_LA_SLTUI_EMIT(&cursor, la_t2, la_t0, lanes);
+    FT_LA_ORI_EMIT(&cursor, la_t3, la_zero, lanes);
+    FT_LA_MASKEQZ_EMIT(&cursor, la_t0, la_t0, la_t2);
+    FT_LA_MASKNEZ_EMIT(&cursor, la_t3, la_t3, la_t2);
+    FT_LA_OR_EMIT(&cursor, la_t0, la_t0, la_t3);
+
+    if (self_mask) {
+        /* If the left string contains every valid right-hand lane, each
+         * lane matches itself. Otherwise later repeated bytes may match. */
+        FT_LA_OR_EMIT(&cursor, la_t3, la_t0, la_zero);
+        FT_LA_LU12I_W_EMIT(&cursor, la_t0, 16);
+        FT_LA_ADDI_D_EMIT(&cursor, la_t0, la_t0, -1);
+        whole_left = cursor;
+        FT_LA_BEQZ_EMIT(&cursor, la_t2, 0);
+        right_prefix = cursor;
+        FT_LA_BGEU_EMIT(&cursor, la_t3, la_t1, 0);
+        FT_LA_OR_EMIT(&cursor, la_t0, la_t3, la_zero);
+    }
+    FT_LA_VXOR_V_EMIT(&cursor, any, any, any);
+    skip_empty = cursor;
+    FT_LA_BEQZ_EMIT(&cursor, la_t0, 0);
+    loop = cursor;
+    FT_LA_ADDI_D_EMIT(&cursor, la_t0, la_t0, -1);
+    if (words) {
+        FT_LA_VREPLVE_H_EMIT(&cursor, equal, left, la_t0);
+        FT_LA_VSEQ_H_EMIT(&cursor, equal, equal, right);
+    } else {
+        FT_LA_VREPLVE_B_EMIT(&cursor, equal, left, la_t0);
+        FT_LA_VSEQ_B_EMIT(&cursor, equal, equal, right);
+    }
+    FT_LA_VOR_V_EMIT(&cursor, any, any, equal);
+    FT_LA_BNEZ_EMIT(&cursor, la_t0, loop - cursor);
+    *skip_empty = FT_LA_BEQZ(la_t0, cursor - skip_empty);
+
+    if (words) {
+        FT_LA_VMSKLTZ_H_EMIT(&cursor, any, any);
+    } else {
+        FT_LA_VMSKLTZ_B_EMIT(&cursor, any, any);
+    }
+    FT_LA_VPICKVE2GR_WU_EMIT(&cursor, la_t0, any, 0);
+    if (self_mask) {
+        *whole_left = FT_LA_BEQZ(la_t2, cursor - whole_left);
+        *right_prefix = FT_LA_BGEU(la_t3, la_t1, cursor - right_prefix);
+    }
+    /* Mask out invalid right-hand lanes. An INT32_MIN length saturates to
+     * the lane count, like every unsigned magnitude at least that large. */
+    FT_LA_SLTUI_EMIT(&cursor, la_t3, la_t1, lanes);
+    FT_LA_SLLI_D_EMIT(&cursor, la_t2, la_t2, 7);
+    FT_LA_SLLI_D_EMIT(&cursor, la_t4, la_t3, 6);
+    FT_LA_OR_EMIT(&cursor, la_t2, la_t2, la_t4);
+    FT_LA_ADDI_D_EMIT(&cursor, la_t3, la_t3, -1);
+    FT_LA_ORI_EMIT(&cursor, la_t4, la_zero, 1);
+    FT_LA_SLL_D_EMIT(&cursor, la_t4, la_t4, la_t1);
+    FT_LA_ADDI_D_EMIT(&cursor, la_t4, la_t4, -1);
+    FT_LA_OR_EMIT(&cursor, la_t3, la_t3, la_t4);
+    FT_LA_AND_EMIT(&cursor, la_t0, la_t0, la_t3);
+
+    FT_LA_SLTU_EMIT(&cursor, la_t3, la_zero, la_t0);
+    FT_LA_OR_EMIT(&cursor, la_t2, la_t2, la_t3);
+    FT_LA_ANDI_EMIT(&cursor, la_t3, la_t0, 1);
+    FT_LA_SLLI_D_EMIT(&cursor, la_t3, la_t3, 11);
+    FT_LA_OR_EMIT(&cursor, la_t2, la_t2, la_t3);
+    FT_LA_X86MTFLAG_EMIT(&cursor, la_t2, 0x3f);
+    if (index_result) {
+        /* Use the lane count as the index of an empty match mask. */
+        if (words) {
+            FT_LA_ORI_EMIT(&cursor, la_t0, la_t0, 0x100);
+        } else {
+            FT_LA_LU12I_W_EMIT(&cursor, la_t1, 16);
+            FT_LA_OR_EMIT(&cursor, la_t0, la_t0, la_t1);
+        }
+        FT_LA_CTZ_W_EMIT(&cursor, ft_gpr(rcx_index), la_t0);
+    } else {
+        FT_LA_VXOR_V_EMIT(&cursor, ft_xmm(0), ft_xmm(0), ft_xmm(0));
+        FT_LA_VINSGR2VR_W_EMIT(&cursor, ft_xmm(0), la_t0, 0);
+    }
+    *out = cursor;
+    return cursor - start;
+}
+#endif
+
 static int ft_emit_latu_pcmp_helper(uint32_t **out,
                                     const FastTemplateFields *fields,
                                     target_ulong pc, void *func,
@@ -3139,6 +3353,19 @@ static int ft_emit_latu_pcmp_helper(uint32_t **out,
         (!memory && src >= XMM_NUM)) {
         return 0;
     }
+#if defined(TARGET_X86_64) && !defined(QUICKTRANS_LATU_I386)
+    /* The hard-FPU helper path also saves x87 tags, stack and MMX state. */
+    if (explicit_length &&
+        ((!option_soft_fpu && !(ctrl & ~0x81u)) ||
+         (!index_result && ((ctrl & ~0x80u) == 1 ||
+          ((ctrl & ~0x80u) == 0 && !memory && dst == src)))) &&
+        (fields->rex < 0 || !(fields->rex & 8))) {
+        return ft_emit_latu_pcmpestr_equal_any(out, fields, pc, index_result);
+    }
+    if (!explicit_length && !(ctrl & ~0x81u)) {
+        return ft_emit_latu_pcmpistr_any(out, fields, pc, index_result);
+    }
+#endif
     if (memory) {
         int addr;
         if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
@@ -3289,11 +3516,112 @@ static int ft_emit_call_pcmpestrm_helper(uint32_t **out,
 #endif
 }
 
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && defined(TARGET_X86_64) && !defined(QUICKTRANS_LATU_I386)
+/* PCMPESTRI, positive unsigned-word ranges with a least-significant index.
+ * REX.W selects signed 64-bit explicit lengths. The two's-complement
+ * magnitude of INT64_MIN remains a large unsigned value, so it saturates. */
+static void ft_emit_pcmpestri_word_ranges(uint32_t **out, int ranges, int text)
+{
+    uint32_t *end_ranges[4];
+    int lower = ft_vscratch, upper = ft_vscratch + 1, hits = ft_vscratch + 2;
+    int index = ft_gpr(rcx_index);
+
+    FT_LA_SRAI_D_EMIT(out, la_t4, ft_gpr(rax_index), 63);
+    FT_LA_XOR_EMIT(out, la_t0, ft_gpr(rax_index), la_t4);
+    FT_LA_SUB_D_EMIT(out, la_t0, la_t0, la_t4);
+    FT_LA_SRAI_D_EMIT(out, la_t4, ft_gpr(rdx_index), 63);
+    FT_LA_XOR_EMIT(out, la_t1, ft_gpr(rdx_index), la_t4);
+    FT_LA_SUB_D_EMIT(out, la_t1, la_t1, la_t4);
+
+    FT_LA_VXOR_V_EMIT(out, hits, hits, hits);
+    for (int pair = 0; pair < 4; ++pair) {
+        FT_LA_SLTUI_EMIT(out, la_t4, la_t0, 2 * pair + 2);
+        end_ranges[pair] = *out;
+        FT_LA_BNEZ_EMIT(out, la_t4, 0);
+        FT_LA_VREPLVEI_H_EMIT(out, lower, ranges, 2 * pair);
+        FT_LA_VREPLVEI_H_EMIT(out, upper, ranges, 2 * pair + 1);
+        FT_LA_VSLE_HU_EMIT(out, lower, lower, text);
+        FT_LA_VSLE_HU_EMIT(out, upper, text, upper);
+        FT_LA_VAND_V_EMIT(out, lower, lower, upper);
+        FT_LA_VOR_V_EMIT(out, hits, hits, lower);
+    }
+    for (int pair = 0; pair < 4; ++pair) {
+        ft_patch_branch_to(end_ranges[pair], FT_BRANCH_BNEZ, la_t4, la_zero, *out);
+    }
+    FT_LA_VMSKLTZ_H_EMIT(out, hits, hits);
+    FT_LA_VPICKVE2GR_WU_EMIT(out, index, hits, 0);
+
+    /* SF/ZF reflect whether either length fills the whole register. */
+    FT_LA_SLTUI_EMIT(out, la_t2, la_t0, 8);
+    FT_LA_SLTUI_EMIT(out, la_t3, la_t1, 8);
+    FT_LA_SLLI_D_EMIT(out, la_t2, la_t2, 7);
+    FT_LA_SLLI_D_EMIT(out, la_t4, la_t3, 6);
+    FT_LA_OR_EMIT(out, la_t2, la_t2, la_t4);
+
+    /* Keep only valid text lanes. A full-length source uses all bits. */
+    FT_LA_ADDI_D_EMIT(out, la_t3, la_t3, -1);
+    FT_LA_ORI_EMIT(out, la_t4, la_zero, 1);
+    FT_LA_SLL_D_EMIT(out, la_t4, la_t4, la_t1);
+    FT_LA_ADDI_D_EMIT(out, la_t4, la_t4, -1);
+    FT_LA_OR_EMIT(out, la_t3, la_t3, la_t4);
+    FT_LA_AND_EMIT(out, index, index, la_t3);
+
+    FT_LA_SLTU_EMIT(out, la_t3, la_zero, index);
+    FT_LA_OR_EMIT(out, la_t2, la_t2, la_t3);
+    FT_LA_ANDI_EMIT(out, la_t3, index, 1);
+    FT_LA_SLLI_D_EMIT(out, la_t3, la_t3, 11);
+    FT_LA_OR_EMIT(out, la_t2, la_t2, la_t3);
+    FT_LA_X86MTFLAG_EMIT(out, la_t2, 0x3f);
+    FT_LA_ORI_EMIT(out, index, index, 0x100);
+    FT_LA_CTZ_W_EMIT(out, index, index);
+}
+#endif
+
 static int ft_emit_call_pcmpestri_helper(uint32_t **out,
                                          const FastTemplateFields *fields,
                                          target_ulong pc)
 {
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(TARGET_X86_64) && !defined(QUICKTRANS_LATU_I386)
+    /* Equal-any with identical operands matches byte zero whenever both
+     * explicit strings are nonempty. EAX and EDX supply signed lengths. */
+    if ((fields->imm & ~0x80) == 0 && fields->modrm_mod == 3 &&
+        (fields->rex < 0 || !(fields->rex & 8)) &&
+        ft_modrm_reg_index(fields) == ft_modrm_rm_index(fields)) {
+        uint32_t *begin = *out;
+        int index = ft_gpr(rcx_index);
+
+        /* |length| < 16 iff unsigned(length + 15) < 31 modulo 2^32. */
+        FT_LA_ADDI_W_EMIT(out, la_t0, ft_gpr(rax_index), 15);
+        FT_LA_ADDI_W_EMIT(out, la_t1, ft_gpr(rdx_index), 15);
+        FT_LA_SLTUI_EMIT(out, la_t0, la_t0, 31);
+        FT_LA_SLTUI_EMIT(out, la_t1, la_t1, 31);
+        FT_LA_SLLI_D_EMIT(out, la_t0, la_t0, 7);
+        FT_LA_SLLI_D_EMIT(out, la_t1, la_t1, 6);
+        FT_LA_OR_EMIT(out, la_t0, la_t0, la_t1);
+        FT_LA_ADDI_W_EMIT(out, la_t1, ft_gpr(rax_index), 0);
+        FT_LA_ADDI_W_EMIT(out, la_t2, ft_gpr(rdx_index), 0);
+        FT_LA_SLTU_EMIT(out, la_t1, la_zero, la_t1);
+        FT_LA_SLTU_EMIT(out, la_t2, la_zero, la_t2);
+        FT_LA_AND_EMIT(out, la_t1, la_t1, la_t2);
+        FT_LA_OR_EMIT(out, la_t0, la_t0, la_t1);
+        FT_LA_SLLI_D_EMIT(out, la_t2, la_t1, 11);
+        FT_LA_OR_EMIT(out, la_t0, la_t0, la_t2);
+        FT_LA_X86MTFLAG_EMIT(out, la_t0, 0x3f);
+        FT_LA_XORI_EMIT(out, index, la_t1, 1);
+        FT_LA_SLLI_D_EMIT(out, index, index, 4);
+        return *out - begin;
+    }
+    if ((fields->imm & ~0x80) == 0x25 && fields->modrm_mod == 3 &&
+        fields->rex >= 0 && (fields->rex & 8)) {
+        int left = ft_modrm_reg_index(fields), right = ft_modrm_rm_index(fields);
+        if (left < XMM_NUM && right < XMM_NUM) {
+            uint32_t *begin = *out;
+            ft_emit_pcmpestri_word_ranges(out, ft_xmm(left), ft_xmm(right));
+            return *out - begin;
+        }
+    }
+#endif
     return ft_emit_latu_pcmp_helper(out, fields, pc,
                                     (void *)helper_pcmpestri_xmm,
                                     true, true);
