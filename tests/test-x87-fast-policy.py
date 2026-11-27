@@ -39,6 +39,7 @@ for name in ['ft_soft_x87_guard', 'ft_soft_x87_base', 'ft_soft_x87_slot',
 source += function(base / 'emit-x87.inc.c', 'ft_emit_x87_compare_fallback') + '\n'
 source += function(base / 'emit-x87.inc.c', 'ft_emit_x87_integer_fallback') + '\n'
 source += function(base / 'emit-x87.inc.c', 'ft_emit_x87_environment_fallback') + '\n'
+source += function(base / 'emit-x87.inc.c', 'ft_fxsave_target') + '\n'
 source += function(base / 'emit-x87.inc.c', 'ft_emit_x87_fx_fallback') + '\n'
 source += '\n#endif\n'
 ops = sorted(set(re.findall(r'FT_LA_([A-Z0-9_]+)_EMIT', source)))
@@ -327,7 +328,13 @@ int main(void){
             FastTemplateFields f={0};option_soft_fpu_fast=~0u;out=buf;
             assert(ft_emit_x87_soft_binary_mem(&out,&f,0,width,integer,op));
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
-            no_helper(out); assert(out-buf==13+(integer||width==32));
+            if (integer && op >= 6) {
+                /* FIDIV/FIDIVR require the checked integer-memory helper. */
+                assert(buf[0] == 999);
+            } else {
+                no_helper(out);
+                assert(out-buf==13+(integer||width==32));
+            }
 #endif
             option_soft_fpu_fast=0;out=buf;assert(ft_emit_x87_soft_binary_mem(&out,&f,0,width,integer,op));assert(buf[0]==999);
         }
