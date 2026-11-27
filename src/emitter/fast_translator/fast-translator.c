@@ -137,6 +137,19 @@ bool latx_fast_translate_sample_for_bench(CPUArchState *env,
 #include "ts.h"
 #endif
 #include "reg-map.h"
+
+/* The low eight register slots have the same numbering on both targets. */
+#ifdef QUICKTRANS_LATU_I386
+#define rax_index eax_index
+#define rbx_index ebx_index
+#define rcx_index ecx_index
+#define rdx_index edx_index
+#define rsp_index esp_index
+#define rbp_index ebp_index
+#define rsi_index esi_index
+#define rdi_index edi_index
+#endif
+
 #include "tu.h"
 #include "exec/cpu_ldst.h"
 #include "exec/cpu-common.h"
@@ -1141,6 +1154,11 @@ static void ft_debug_dump_live_regs(CPUArchState *env, target_ulong pc,
         return;
     }
 
+#ifdef QUICKTRANS_LATU_I386
+    fprintf(stderr, "[FT-STATE] phase=%s pc=0x%x eax=0x%x esp=0x%x\n",
+            phase, (unsigned)pc, (unsigned)env->regs[eax_index],
+            (unsigned)env->regs[esp_index]);
+#else
     fprintf(stderr,
             "[FT-STATE] phase=%s pc=0x%lx eip=0x%lx cc_src=0x%lx "
             "cc_op=%u cond=0x%lx eflags=0x%lx rsp=0x%lx rbp=0x%lx rsi=0x%lx "
@@ -1167,6 +1185,7 @@ static void ft_debug_dump_live_regs(CPUArchState *env, target_ulong pc,
             (unsigned long)env->regs[r9_index],
             (unsigned long)env->regs[r10_index],
             (unsigned long)env->regs[r11_index]);
+#endif
 #else
     /* Diagnostic instrumentation is absent from release builds. */
 #endif

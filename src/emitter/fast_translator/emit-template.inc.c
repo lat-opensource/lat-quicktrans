@@ -360,11 +360,11 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
         } else {
             int addr;
 
-            if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+            if (!ft_emit_mov_mem_addr(&out, fields, pc, &addr)) {
                 return 0;
             }
             FT_LA_LD_WU_EMIT(&out, ft_gpr(dst), addr,
-                              ft_mem_access_offset(fields, addr));
+                              ft_mov_access_offset(fields, pc, addr));
         }
         break;
     }
@@ -507,6 +507,26 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
         if (dst >= GPR_NUM) {
             return 0;
         }
+#ifdef FT_HAS_USER_RIP_LOAD
+        if (fields->kind == FT_BSF_R32_RM32 && ft_rip_relative_mem(fields) &&
+            tb && (tb->flags & HF_CS64_MASK) &&
+            ((pc + fields->size + fields->disp) & ~TARGET_PAGE_MASK) <=
+                TARGET_PAGE_SIZE - sizeof(uint32_t)) {
+            if (ft_rex_w(fields) ||
+                !ft_emit_bsf_rip32(&out, pc + fields->size + fields->disp,
+                                   &src, fields->skip_flags)) {
+                return 0;
+            }
+            if (!fields->skip_flags) {
+                FT_LA_ORI_EMIT(&out, la_t4, la_zero, 0xfff);
+                FT_LA_MASKNEZ_EMIT(&out, la_t4, la_t4, src);
+                FT_LA_X86MTFLAG_EMIT(&out, la_t4, ZF_USEDEF_BIT);
+            }
+            FT_LA_BEQ_EMIT(&out, src, la_zero, 2);
+            FT_LA_CTZ_D_EMIT(&out, ft_gpr(dst), src);
+            break;
+        }
+#endif
         if (is_64) {
             if (!ft_rex_w(fields) ||
                 !ft_emit_load_rm64(&out, fields, pc, &src)) {
@@ -809,7 +829,7 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
                     return 0;
                 }
                 dst_or_base = la_t1;
-                rip_unaligned = target & (mem_width - 1);
+                rip_unaligned = ft_split_rip_store(fields, target, mem_width);
             } else {
                 if (!ft_emit_mem_addr(&out, fields, &dst_or_base)) {
                     return 0;
@@ -860,7 +880,7 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
                     return 0;
                 }
                 dst_or_base = la_t1;
-                rip_unaligned = target & 7;
+                rip_unaligned = ft_split_rip_store(fields, target, 8);
             } else {
                 if (!ft_emit_mem_addr(&out, fields, &dst_or_base)) {
                     return 0;
@@ -2867,9 +2887,15 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
             }
             if (fields->segment == R_FS || fields->segment == R_GS) {
                 int offset = offsetof(CPUX86State, segs[fields->segment].base);
-                ft_emit_load_env(&out, la_t0, offset, FT_LA_OPCODE_LD_D);
-                FT_LA_ADD_D_EMIT(&out, la_t1, la_t1, la_t0);
+                ft_emit_load_env(&out, la_t0, offset, FT_LA_LD_TARGET);
+                ft_emit_segment_sum(&out, la_t1, la_t1, la_t0);
             }
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+            if (!fields->imm) {
+                FT_LA_ST_B_EMIT(&out, la_zero, la_t1, 0);
+                break;
+            }
+#endif
             FT_LA_ORI_EMIT(&out, la_t0, la_zero, fields->imm);
             FT_LA_ST_B_EMIT(&out, la_t0, la_t1, 0);
         } else {
@@ -3469,11 +3495,11 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
         } else {
             int addr;
 
-            if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+            if (!ft_emit_mov_mem_addr(&out, fields, pc, &addr)) {
                 return 0;
             }
             FT_LA_FLD_D_EMIT(&out, ft_mmx(dst), addr,
-                                   ft_mem_access_offset(fields, addr));
+                                   ft_mov_access_offset(fields, pc, addr));
         }
         break;
     }
@@ -3780,11 +3806,11 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
         } else {
             int addr;
 
-            if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+            if (!ft_emit_mov_mem_addr(&out, fields, pc, &addr)) {
                 return 0;
             }
             FT_LA_VLD_EMIT(&out, ft_xmm(dst), addr,
-                                   ft_mem_access_offset(fields, addr));
+                                   ft_mov_access_offset(fields, pc, addr));
         }
         break;
     }
@@ -3807,12 +3833,11 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
         } else {
             int addr;
 
-            if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+            if (!ft_emit_mov_mem_addr(&out, fields, pc, &addr)) {
                 return 0;
             }
             if (!ft_emit_store_xmm128_as_gpr(&out, ft_xmm(src), addr,
-                                             ft_mem_access_offset(fields,
-                                                                  addr))) {
+                                             ft_mov_access_offset(fields, pc, addr))) {
                 return 0;
             }
         }
