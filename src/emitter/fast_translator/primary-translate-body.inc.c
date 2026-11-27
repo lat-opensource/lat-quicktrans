@@ -479,6 +479,30 @@ decoded_block_ready:
 #endif
 
         if (ft_template_uses_mmx(fields) &&
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+            /* Consecutive copies of these operations keep MMX mode. A
+             * preceding MOVQ or MOVNTQ store must succeed to reach the next one. */
+            !(!debug_live && i &&
+              (fields->kind == FT_PALIGNR_MMX_MMXM64_IMM8 ||
+               fields->kind == FT_PSHUFW_MMX_MMXM_IMM8 ||
+#ifdef QUICKTRANS_LATU_I386
+               (fields->kind == FT_SIMD_BIN_MMX_MMXM64 &&
+                fields_buf[i - 1].id == fields->id &&
+                (fields->id == dt_X86_INS_PSIGNB || fields->id == dt_X86_INS_PSIGNW ||
+                 fields->id == dt_X86_INS_PSIGND)) ||
+               fields->kind == FT_PAVGB_MMX_MMXM64 ||
+               fields->kind == FT_PAVGW_MMX_MMXM64 ||
+               (fields->kind == FT_PMULUDQ_MMX_MMXM64 &&
+                fields->modrm_mod != 3 && fields_buf[i - 1].modrm_mod != 3) ||
+#endif
+               fields->kind == FT_MOVDQ2Q_MMX_XMM ||
+               fields->kind == FT_MOVQ2DQ_XMM_MMX ||
+               (fields->kind == FT_MOVQ_MMXM64_MMX &&
+                (fields->id == dt_X86_INS_MOVQ || fields->id == dt_X86_INS_MOVNTQ) &&
+                fields->modrm_mod != 3 && fields_buf[i - 1].id == fields->id &&
+                fields_buf[i - 1].modrm_mod != 3)) &&
+              fields_buf[i - 1].kind == fields->kind) &&
+#endif
             ft_mmx_entry_required(mmx_active)) {
             uint32_t *out = code + emitted;
 
@@ -567,6 +591,12 @@ decoded_block_ready:
                                                          first, last);
             }
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        } else if (fields->kind == FT_SIMD_BIN_MMX_MMXM64 && !debug_live &&
+                   i > 0 && fields_buf[i - 1].kind == fields->kind &&
+                   fields_buf[i - 1].id == fields->id && ft_is_mmx_pabs(fields)) {
+            /* An adjacent successful PABS already entered MMX mode. */
+            insn_emitted = ft_emit_simd_bin_mmx_body(fields, tb, fields->address,
+                                                     insn_code, false);
         } else if (fields->kind == FT_AES_ROUND_XMM_XMMM &&
                    fields->modrm_mod == 3 && !debug_live && !option_vpaes &&
                    (fields->id == dt_X86_INS_AESENC ||

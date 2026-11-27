@@ -3789,7 +3789,12 @@ static bool ft_template_uses_mmx(const FastTemplateFields *fields)
     }
     if (kind >= FT_PSHUFW_MMX_MMXM_IMM8 &&
         kind <= FT_MOVQ2DQ_XMM_MMX) {
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        /* PAND must fetch the operand before changing MMX mode. */
+        return kind != FT_PAND_MMX_MMXM64;
+#else
         return true;
+#endif
     }
 
     switch (kind) {
@@ -3797,22 +3802,30 @@ static bool ft_template_uses_mmx(const FastTemplateFields *fields)
     case FT_CVTPI2PS_XMM_MMX:
         return fields->modrm_mod == 3;
     case FT_MOVQ_MMX_RM64:
+#if !defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
+    /* LATU emits the mode store after fetching these source operands. */
+    case FT_PINSRW_MMX_RM16_IMM8:
+    case FT_PSHUFB_MMX_MMXM64:
+#endif
     case FT_MOVQ_RM64_MMX:
     case FT_MOVQ_MMXM64_MMX:
     case FT_MOVD_MMX_RM32:
     case FT_MOVD_RM32_MMX:
     case FT_MOVQ_MMX_RM64_GPR:
     case FT_PEXTRW_R32_MMX_IMM8:
-    case FT_PINSRW_MMX_RM16_IMM8:
     case FT_CVT_FP2I_MMX_XMMM:
     case FT_PMOVMSKB_R32_MMX:
     case FT_MASKMOVQ_MMX_MMX:
     case FT_PALIGNR_MMX_MMXM64_IMM8:
-    case FT_PSHUFB_MMX_MMXM64:
     case FT_PHADD_SUB_MMX_MMXM64:
     case FT_SIMD_MADD_MMX_MMXM64:
-    case FT_SIMD_BIN_MMX_MMXM64:
         return true;
+    case FT_SIMD_BIN_MMX_MMXM64:
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        return !ft_is_mmx_pabs(fields);
+#else
+        return true;
+#endif
     default:
         return false;
     }
