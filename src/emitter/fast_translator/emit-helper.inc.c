@@ -2127,17 +2127,21 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         FT_LA_BSTRPICK_D_EMIT(&out, la_a1, ft_gpr(rcx_index), 31, 0);
         ft_emit_default_helper_call(&out, (void *)helper_xgetbv, 1u << 0,
                                     static_context);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
         if (!static_context) {
             ft_emit_store_env(&out, la_a0,
                               offsetof(CPUX86State, tmparea[0]),
                               FT_LA_OPCODE_ST_D);
         }
+#endif
         ft_emit_default_helper_epilogue(&out, static_context, false);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
         if (!static_context) {
             ft_emit_load_env(&out, la_a0,
                              offsetof(CPUX86State, tmparea[0]),
                              FT_LA_OPCODE_LD_D);
         }
+#endif
         FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rax_index), la_a0, 31, 0);
         FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rdx_index), la_a0, 63, 32);
         break;
