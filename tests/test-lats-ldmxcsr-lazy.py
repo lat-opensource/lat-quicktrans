@@ -60,8 +60,8 @@ static void ft_emit_branch_placeholder(uint32_t **out,FastBranchFixup *fix,
 }
 static void ft_bind_branch_label(FastBranchLabel *label,uint32_t *out) { label->pc=out; }
 static void ft_resolve_branch_fixup(FastBranchFixup *fix) { ops[fix->pos].a=fix->label->pc-code; }
-static void ft_emit_fcsr_from_mxcsr(uint32_t **out,int r) { emit(out,FCSR,0,r,0,0); }
-static void ft_emit_lats_mxcsr_status(uint32_t **out,int r) { emit(out,STATUS,0,r,0,0); }
+static void ft_emit_fcsr_from_mxcsr(uint32_t **out,int r,bool loading) { assert(loading);emit(out,FCSR,0,r,0,0); }
+static void ft_emit_mxcsr_status(uint32_t **out,int r) { emit(out,STATUS,0,r,0,0); }
 '''
 main = r'''
 static int build(void) {
@@ -109,7 +109,8 @@ int main(void) {
             assert(env.mxcsr==input);
             assert(fcsr_writes==!hit);
             assert(status_writes==!soft);
-            if(soft&&!hit) {
+            /* The hard-FPU status update also refreshes hflags on lazy hits. */
+            if(!soft||!hit) {
                 bool enabled=(((input>>7)^0x3f)&0x3d)!=0;
                 flags=(flags&~(1u<<HF_SIGFPE_ON))|(enabled<<HF_SIGFPE_ON);
             }

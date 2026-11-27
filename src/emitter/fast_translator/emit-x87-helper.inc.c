@@ -53,13 +53,12 @@ static void ft_x87_latu_fstenv32_no_tag(CPUX86State *env, target_ulong ptr)
 }
 
 /* FNSTENV observes registers; even on a guest-memory fault their raw bits
- * must survive. Convert only a local value for tag classification. */
+ * must survive. Classify the saved binary64 value without changing it. */
 static void ft_x87_latu_fstenv_hard(CPUX86State *env, target_ulong ptr,
                                     int data32)
 {
     uintptr_t ra = GETPC();
     unsigned int tag = 0;
-    float_status status = env->fp_status;
 
     for (unsigned int i = 0; i < 8; ++i) {
         unsigned int entry;
@@ -72,12 +71,13 @@ static void ft_x87_latu_fstenv_hard(CPUX86State *env, target_ulong ptr,
             /* MMX aliases have an all-ones x87 exponent. */
             entry = 2;
         } else {
-            floatx80 value = float64_to_floatx80(
-                (float64)env->fpregs[i].d.low, &status);
-            unsigned int exp = value.high & 0x7fff;
-            entry = exp == 0 && value.low == 0 ? 1 :
-                    exp == 0 || exp == 0x7fff ||
-                    !(value.low & (1ULL << 63)) ? 2 : 0;
+            /* Widening a nonzero binary64 subnormal produces a normal
+             * x87 value unless input flushing makes it zero first. */
+            uint64_t bits = env->fpregs[i].d.low;
+            unsigned int exp = (bits >> 52) & 0x7ff;
+            bool zero = exp == 0 && (!(bits << 12) ||
+                                     env->fp_status.flush_inputs_to_zero);
+            entry = zero ? 1 : exp == 0x7ff ? 2 : 0;
         }
         tag |= entry << (2 * i);
     }
@@ -95,9 +95,14 @@ static void ft_x87_latu_fstenv_hard(CPUX86State *env, target_ulong ptr,
     }
 }
 
+static void ft_convert_fpregs_64_to_x80(CPUX86State *env);
+static void ft_convert_fpregs_x80_to_64(CPUX86State *env);
+
 static void ft_x87_latu_fsave32_no_tag(CPUX86State *env, target_ulong ptr)
 {
     uintptr_t ra = GETPC();
+    ft_convert_fpregs_64_to_x80(env);
+    update_fp_status(env);
     /* Legacy tag-off FNSAVE exports all-valid tags, regardless of env tags. */
     ft_x87_latu_store_env32(env, ptr, 0, ra);
     ptr += 28;
@@ -109,6 +114,7 @@ static void ft_x87_latu_fsave32_no_tag(CPUX86State *env, target_ulong ptr)
     }
     /* As in do_fsave, reset only after every guest write succeeds. */
     helper_fninit(env);
+    ft_convert_fpregs_x80_to_64(env);
 }
 #endif
 
@@ -335,14 +341,41 @@ static bool ft_x87_propagate_quiet_nans(CPUX86State *env, unsigned int dst)
     return false;
 }
 
+static void ft_x87_fscale_nonempty(CPUX86State *env)
+{
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* Scaling a normal extended value by an integer power of two only
+     * changes its exponent while the result stays in the normal range.
+     * The full helper uses extended precision regardless of x87 PC. */
+    unsigned top = env->fpstt;
+    floatx80 value = env->fpregs[top].d;
+    floatx80 scale = env->fpregs[(top + 1) & 7].d;
+    int exponent = value.high & 0x7fff;
+    int scale_exponent = scale.high & 0x7fff;
+    if (option_soft_fpu && exponent > 0 && exponent < 0x7fff &&
+        scale_exponent > 0 && scale_exponent <= 0x400d &&
+        (value.low & scale.low) >> 63 &&
+        !(env->fpus & ~env->fpuc & 0x3f)) {
+        int shift = scale_exponent < 0x3fff ? 0 :
+                    (int)(scale.low >> (63 - (scale_exponent - 0x3fff)));
+        int result = exponent + ((scale.high & 0x8000) ? -shift : shift);
+        if (result > 0 && result < 0x7fff) {
+            env->fpregs[top].d.high = (value.high & 0x8000) | result;
+            return;
+        }
+    }
+#endif
+    if (!ft_x87_propagate_quiet_nans(env, env->fpstt)) {
+        helper_fscale(env);
+    }
+}
+
 static void ft_x87_helper_fscale(CPUX86State *env)
 {
     if (!ft_x87_check_stack(env, 3, 1, 0, 0)) {
         return;
     }
-    if (!ft_x87_propagate_quiet_nans(env, env->fpstt)) {
-        helper_fscale(env);
-    }
+    ft_x87_fscale_nonempty(env);
 }
 
 static void ft_x87_helper_fld1(CPUX86State *env)
@@ -722,7 +755,18 @@ static void ft_x87_frndint_soft(CPUX86State *env)
 }
 #endif
 
-FT_X87_CHECKED_UNARY(fsqrt)
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#include "x87-sqrt.h"
+#else
+#define ft_x87_sqrt_nonempty helper_fsqrt
+#endif
+
+static void ft_x87_helper_fsqrt(CPUX86State *env)
+{
+    if (ft_x87_check_stack(env, 1, 1, 0, 0)) {
+        ft_x87_sqrt_nonempty(env);
+    }
+}
 FT_X87_CHECKED_UNARY(fsin)
 FT_X87_CHECKED_UNARY(fcos)
 #undef FT_X87_CHECKED_UNARY
@@ -1040,16 +1084,67 @@ static void ft_x87_helper_fxtract(CPUX86State *env)
     }
 }
 
-#define FT_X87_CHECKED_BINARY(name, outputs, pops) \
+/* A normal power-of-two divisor lets a complete reduction split the
+ * dividend's significand into quotient and remainder without division. */
+static inline __attribute__((always_inline)) bool ft_x87_remainder_pow2(CPUX86State *env, bool nearest)
+{
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    unsigned top = env->fpstt;
+    floatx80 a = env->fpregs[top].d;
+    floatx80 b = env->fpregs[(top + 1) & 7].d;
+    unsigned ae = a.high & 0x7fff;
+    unsigned be = b.high & 0x7fff;
+    unsigned sign = a.high & 0x8000;
+    uint64_t q = 0;
+    if (!option_soft_fpu || ae >= be + 64 || b.low != (UINT64_C(1) << 63) ||
+        !be || be == 0x7fff || (env->fpus & ~env->fpuc & 0x3f)) {
+        return false;
+    }
+    if (ae || a.low) {
+        if (!ae || ae == 0x7fff || !(a.low >> 63) || ae < be) {
+            return false;
+        }
+        unsigned shift = 63 - (ae - be);
+        uint64_t unit = UINT64_C(1) << shift;
+        uint64_t remainder = a.low & (unit - 1);
+        q = a.low >> shift;
+        if (nearest && remainder &&
+            (remainder > unit / 2 || (remainder == unit / 2 && (q & 1)))) {
+            ++q;
+            remainder = unit - remainder;
+            sign ^= 0x8000;
+        }
+        unsigned result_exp = 0;
+        if (remainder) {
+            unsigned normalize = __builtin_clzll(remainder);
+            if (ae <= normalize) {
+                return false;
+            }
+            result_exp = ae - normalize;
+            remainder <<= normalize;
+        }
+        env->fpregs[top].d.low = remainder;
+        env->fpregs[top].d.high = sign | result_exp;
+    }
+    env->fpus = (env->fpus & ~0x4700) | ((q & 4) << 6) |
+                ((q & 2) << 13) | ((q & 1) << 9);
+    return true;
+#else
+    return false;
+#endif
+}
+
+#define FT_X87_CHECKED_REMAINDER(name, nearest) \
 static void ft_x87_helper_##name(CPUX86State *env) \
 { \
-    if (ft_x87_check_stack(env, 3, outputs, 0, pops)) { \
+    if (ft_x87_check_stack(env, 3, 1, 0, 0) && \
+        !ft_x87_remainder_pow2(env, nearest)) { \
         helper_##name(env); \
     } \
 }
-FT_X87_CHECKED_BINARY(fprem, 1, 0)
-FT_X87_CHECKED_BINARY(fprem1, 1, 0)
-#undef FT_X87_CHECKED_BINARY
+FT_X87_CHECKED_REMAINDER(fprem, false)
+FT_X87_CHECKED_REMAINDER(fprem1, true)
+#undef FT_X87_CHECKED_REMAINDER
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
 /* Mode-2 shared regions have already selected the checked soft-FPU policy.
@@ -1062,21 +1157,34 @@ static void ft_soft_##name(CPUX86State *env) \
     if (!env->fptags[env->fpstt]) helper_##name(env); \
     else ft_soft_##name##_slow(env); \
 }
-FT_SOFT_UNARY_ENTRY(fsqrt)
+static __attribute__((noinline)) void ft_soft_fsqrt_slow(CPUX86State *env)
+{
+    ft_x87_helper_fsqrt(env);
+}
+static void ft_soft_fsqrt(CPUX86State *env)
+{
+    if (!env->fptags[env->fpstt]) {
+        ft_x87_sqrt_nonempty(env);
+    } else {
+        ft_soft_fsqrt_slow(env);
+    }
+}
 FT_SOFT_UNARY_ENTRY(fsin)
 #undef FT_SOFT_UNARY_ENTRY
 
-#define FT_SOFT_BINARY_ENTRY(name) \
+#define FT_SOFT_BINARY_ENTRY(name, nearest) \
 static __attribute__((noinline)) void ft_soft_##name##_slow(CPUX86State *env) \
 { ft_x87_helper_##name(env); } \
 static void ft_soft_##name(CPUX86State *env) \
 { \
     unsigned top = env->fpstt; \
-    if (!(env->fptags[top] | env->fptags[(top + 1) & 7])) helper_##name(env); \
+    if (!(env->fptags[top] | env->fptags[(top + 1) & 7])) { \
+        if (!ft_x87_remainder_pow2(env, nearest)) helper_##name(env); \
+    } \
     else ft_soft_##name##_slow(env); \
 }
-FT_SOFT_BINARY_ENTRY(fprem)
-FT_SOFT_BINARY_ENTRY(fprem1)
+FT_SOFT_BINARY_ENTRY(fprem, false)
+FT_SOFT_BINARY_ENTRY(fprem1, true)
 #undef FT_SOFT_BINARY_ENTRY
 
 static __attribute__((noinline)) void ft_soft_f2xm1_slow(CPUX86State *env)
@@ -1096,7 +1204,7 @@ static void ft_soft_fscale(CPUX86State *env)
     if (env->fptags[top] | env->fptags[(top + 1) & 7]) {
         ft_soft_fscale_slow(env); return;
     }
-    if (!ft_x87_propagate_quiet_nans(env, top)) helper_fscale(env);
+    ft_x87_fscale_nonempty(env);
 }
 #define FT_SOFT_MEMORY_ENTRY(name) \
 static __attribute__((noinline)) void ft_soft_memory_##name##_slow(CPUX86State *env) \
@@ -1115,6 +1223,49 @@ FT_SOFT_MEMORY_ENTRY(fsubr)
 FT_SOFT_MEMORY_ENTRY(fdiv)
 FT_SOFT_MEMORY_ENTRY(fdivr)
 #undef FT_SOFT_MEMORY_ENTRY
+
+/* Keep conversion, including signaling-NaN handling, before the stack check. */
+static inline void ft_soft_load_m32(CPUX86State *env, uint32_t value)
+{
+    unsigned exponent = (value >> 23) & 0xff;
+    if (exponent > 0 && exponent < 0xff && !(env->fpus & ~env->fpuc & 0x3f)) {
+        env->ft0 = make_floatx80(((value >> 16) & 0x8000) | (exponent + 0x3f80),
+                                (UINT64_C(1) << 63) | ((uint64_t)value << 40));
+    } else {
+        ft_x87_memory_flds(env, value);
+    }
+}
+
+static inline void ft_soft_load_m64(CPUX86State *env, uint64_t value)
+{
+    unsigned exponent = (value >> 52) & 0x7ff;
+    if (exponent > 0 && exponent < 0x7ff && !(env->fpus & ~env->fpuc & 0x3f)) {
+        env->ft0 = make_floatx80(((value >> 48) & 0x8000) | (exponent + 0x3c00),
+                                (UINT64_C(1) << 63) | (value << 11));
+    } else {
+        ft_x87_memory_fldl(env, value);
+    }
+}
+#define FT_SOFT_BINARY_MEMORY(name, width, type) \
+static void ft_soft_##name##_m##width(CPUX86State *env, type value) \
+{ \
+    ft_soft_load_m##width(env, value); \
+    ft_soft_memory_##name(env); \
+}
+FT_SOFT_BINARY_MEMORY(fadd, 32, uint32_t)
+FT_SOFT_BINARY_MEMORY(fadd, 64, uint64_t)
+FT_SOFT_BINARY_MEMORY(fsub, 32, uint32_t)
+FT_SOFT_BINARY_MEMORY(fsub, 64, uint64_t)
+FT_SOFT_BINARY_MEMORY(fsubr, 32, uint32_t)
+FT_SOFT_BINARY_MEMORY(fsubr, 64, uint64_t)
+FT_SOFT_BINARY_MEMORY(fmul, 32, uint32_t)
+FT_SOFT_BINARY_MEMORY(fmul, 64, uint64_t)
+FT_SOFT_BINARY_MEMORY(fdiv, 32, uint32_t)
+FT_SOFT_BINARY_MEMORY(fdiv, 64, uint64_t)
+FT_SOFT_BINARY_MEMORY(fdivr, 32, uint32_t)
+FT_SOFT_BINARY_MEMORY(fdivr, 64, uint64_t)
+#undef FT_SOFT_BINARY_MEMORY
+
 #endif
 
 #define FT_X87_CHECKED_NAN_POP(name) \
@@ -1170,6 +1321,36 @@ static void ft_x87_helper_fcomi(CPUX86State *env, int st_index, int mode)
     }
 #undef FT_X87_FLAGS
 }
+
+#ifdef QUICKTRANS_LATU
+/* For a populated x87 stack, the shared compare helper supplies all six
+ * integer flags. The non-popping forms do not need a post-compare check. */
+static inline void ft_x87_compare_int_nopop(CPUX86State *env, int index,
+                                             bool quiet)
+{
+    unsigned int top = env->fpstt;
+    if (env->fptags[top] || env->fptags[(top + index) & 7]) {
+        ft_x87_helper_fcomi(env, index, quiet);
+        return;
+    }
+    helper_fmov_FT0_STN(env, index);
+    if (quiet) {
+        helper_fucomi_ST0_FT0(env);
+    } else {
+        helper_fcomi_ST0_FT0(env);
+    }
+}
+
+static void ft_x87_fcomi_nopop(CPUX86State *env, int index)
+{
+    ft_x87_compare_int_nopop(env, index, false);
+}
+
+static void ft_x87_fucomi_nopop(CPUX86State *env, int index)
+{
+    ft_x87_compare_int_nopop(env, index, true);
+}
+#endif
 
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
 static void ft_x87_helper_ftst_fast(CPUX86State *env)
@@ -1438,7 +1619,16 @@ static void ft_x87_hard_fyl2xp1_checked(CPUX86State *env)
          * rounding update required by option_set_rounding_opt. */
         set_float_rounding_mode(float_round_nearest_even, &env->fp_status);
         if (option_set_rounding_opt) {
+#ifdef __loongarch__
+            unsigned int host_fcsr;
+            __asm__ volatile ("movfcsr2gr %0,$r0" : "=r" (host_fcsr));
+            /* FCSR0 bits 9:8 are zero for round-to-nearest. */
+            if (host_fcsr & 0x300) {
+                fesetround(FE_TONEAREST);
+            }
+#else
             fesetround(FE_TONEAREST);
+#endif
         }
         set_floatx80_rounding_precision(floatx80_precision_x, &env->fp_status);
         double logarithm = log1p(x);

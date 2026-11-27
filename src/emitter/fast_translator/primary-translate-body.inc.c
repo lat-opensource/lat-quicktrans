@@ -385,6 +385,23 @@ retry_decode:
         is_ending |= (pc & TARGET_PAGE_MASK) !=
                      (start_pc & TARGET_PAGE_MASK);
 #endif
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+        /* FLDENV loads a dynamic x87 TOP. Only another FLDENV may
+         * follow here: it performs its own access and uses no old TOP. */
+        if (is_ending && fields->kind == FT_HELPER_FLDENV &&
+            option_soft_fpu == 2 && analyze_gpr_high &&
+            fetch_cache_allowed && !debug_skip && !debug_split &&
+            max_insn_len > fields->size &&
+            (pc & TARGET_PAGE_MASK) == (start_pc & TARGET_PAGE_MASK)) {
+            FastDecodedFT next;
+            if (fast_decoder_get_ft(insn_bytes + fields->size,
+                                    max_insn_len - fields->size, pc,
+                                    &next, decode_mode) &&
+                next.fields_valid && next.fields.kind == FT_HELPER_FLDENV) {
+                is_ending = false;
+            }
+        }
+#endif
         if (meta->terminal_exit || is_ending || icount == max_insns) {
             break;
         }
@@ -507,6 +524,34 @@ decoded_block_ready:
                                                    rsp_pending, rsp_step);
         rsp_direct = insn_emitted != 0;
         if (!rsp_direct) {
+#endif
+#ifdef QUICKTRANS_LATU_I386
+        if (!debug_live && option_soft_fpu == 2 && !option_softfpu_fast &&
+            (fields->kind == FT_X87_F2XM1 || fields->kind == FT_X87_FTST ||
+             fields->kind == FT_X87_FRNDINT) &&
+            ((i && fields_buf[i - 1].kind == fields->kind) ||
+             (i + 1 < icount && fields_buf[i + 1].kind == fields->kind))) {
+            uint32_t *cursor = insn_code;
+            if (i == 0 || fields_buf[i - 1].kind != fields->kind)
+                ft_emit_helper_prologue(&cursor);
+            ft_emit_cpu_env_ptr(&cursor, la_a0);
+            void *helper = (void *)ft_x87_helper_f2xm1;
+            if (fields->kind == FT_X87_FTST) {
+                helper = (void *)ft_x87_helper_ftst;
+            } else if (fields->kind == FT_X87_FRNDINT) {
+                helper = (void *)ft_x87_helper_frndint;
+            }
+            ft_emit_host_call(&cursor, helper, 1u << 0);
+            if (i + 1 == icount || fields_buf[i + 1].kind != fields->kind)
+                ft_emit_x87_helper_epilogue(&cursor);
+            insn_emitted = cursor - insn_code;
+        } else if (ft_i386_x87_fast_rounding(fields)) {
+            bool first = i == 0 || !ft_i386_is_x87(&fields_buf[i - 1]);
+            bool last = i + 1 == icount || !ft_i386_is_x87(&fields_buf[i + 1]);
+
+            insn_emitted = ft_emit_i386_x87_fields(fields, tb, fields->address,
+                                                    insn_code, first, last);
+        } else
 #endif
         if (!debug_live && ft_x87_can_share_context(fields)) {
             bool first = i == 0 ||
