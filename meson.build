@@ -78,16 +78,38 @@ quicktrans_smoke = executable(
 )
 test('quicktrans_smoke', quicktrans_smoke)
 
-quicktrans_fast_decoder_hot = executable(
-  'quicktrans_fast_decoder_hot',
-  'tests/fast_decoder_hot.c',
+quicktrans_test_decoder_sources = files(
   'src/decoder/fast_decoder.c',
   'src/decoder/fast_decoder_sse.c',
   'src/templates/fast_decoder_template.c',
+)
+
+quicktrans_fast_decoder_hot = executable(
+  'quicktrans_fast_decoder_hot',
+  'tests/fast_decoder_hot.c',
+  quicktrans_test_decoder_sources,
   include_directories: quicktrans_include_directories,
   c_args: quicktrans_c_args,
 )
 test('quicktrans_fast_decoder_hot', quicktrans_fast_decoder_hot)
+
+quicktrans_latu_decoder_map_prefix = executable(
+  'quicktrans_latu_decoder_map_prefix',
+  'tests/latu-decoder-map-prefix.c',
+  quicktrans_test_decoder_sources,
+  include_directories: quicktrans_include_directories,
+  c_args: quicktrans_c_args + ['-DQUICKTRANS_LATU'],
+)
+test('quicktrans_latu_decoder_map_prefix', quicktrans_latu_decoder_map_prefix)
+
+quicktrans_i386_group1 = executable(
+  'quicktrans_i386_group1',
+  'tests/i386-group1.c',
+  quicktrans_test_decoder_sources,
+  include_directories: quicktrans_include_directories,
+  c_args: quicktrans_c_args + ['-DQUICKTRANS_LATU_I386'],
+)
+test('quicktrans_i386_group1', quicktrans_i386_group1)
 
 fast_translator_check_sources = files(
   'src/emitter/fast_translator/fast-translator.c',

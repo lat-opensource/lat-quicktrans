@@ -644,6 +644,19 @@ static inline FastDecoderFTMatch fd_ft_try_control(FDState *s,
             kind = FT_LFENCE;
             id = dt_X86_INS_LFENCE;
         } else if (decoded->fields.modrm_mod == 3 && ext == 6) {
+            if (s->prefix[0] == dt_X86_PREFIX_REP) {
+#ifdef QUICKTRANS_LATU
+                /* LATU does not expose WAITPKG. Deliver guest #UD at UMONITOR. */
+                decoded->fields.id = dt_X86_INS_UMONITOR;
+                decoded->fields.kind = FT_HELPER_UD2;
+                return fd_ft_finish_match(decoded, s, FT_HELPER_UD2, true);
+#else
+                return FD_FT_NO_MATCH;
+#endif
+            }
+            if (s->prefix[0] || s->prefix[2]) {
+                return FD_FT_NO_MATCH;
+            }
             kind = FT_MFENCE;
             id = dt_X86_INS_MFENCE;
         } else if (decoded->fields.modrm_mod == 3 && ext == 7) {
@@ -707,7 +720,7 @@ static inline FastDecoderFTMatch fd_ft_try_control(FDState *s,
     if (!two_byte && opcode0 == 0xc9) {
         fd_ft_init_fields(&decoded->fields, FT_LEAVE, s, address,
                           opcode0, 0, dt_X86_INS_LEAVE);
-        decoded->fields.alu_width = s->prefix[2] == dt_X86_PREFIX_OPSIZE ?
+        decoded->fields.alu_width = s->dflag == 16 ?
             16 : s->mode ? 64 : 32;
         return fd_ft_finish_match(decoded, s, FT_LEAVE, false);
     }
@@ -874,7 +887,7 @@ static inline FastDecoderFTMatch fd_ft_try_control(FDState *s,
     }
 
     if (!two_byte && opcode0 == 0x68) {
-        bool is_16bit = s->prefix[2] == dt_X86_PREFIX_OPSIZE;
+        bool is_16bit = s->dflag == 16;
         FastTemplateKind kind = is_16bit ? FT_PUSH_IMM16 : FT_PUSH_IMM32;
         int imm_size = is_16bit ? 2 : 4;
 
@@ -886,7 +899,7 @@ static inline FastDecoderFTMatch fd_ft_try_control(FDState *s,
         decoded->fields.imm = is_16bit ?
             (int16_t)fd_ft_read_u16(&s->code[s->pos]) :
             (int32_t)fd_ft_read_u32(&s->code[s->pos]);
-        decoded->fields.alu_width = is_16bit ? 16 : s->mode ? 64 : 32;
+        decoded->fields.alu_width = fd_push_width(s);
         s->pos += imm_size;
         return fd_ft_finish_match(decoded, s, kind, false);
     }
@@ -898,8 +911,7 @@ static inline FastDecoderFTMatch fd_ft_try_control(FDState *s,
             return FD_FT_REJECT;
         }
         decoded->fields.imm = (int8_t)s->code[s->pos++];
-        decoded->fields.alu_width =
-            s->prefix[2] == dt_X86_PREFIX_OPSIZE ? 16 : s->mode ? 64 : 32;
+        decoded->fields.alu_width = fd_push_width(s);
         return fd_ft_finish_match(decoded, s, FT_PUSH_IMM8, false);
     }
 

@@ -100,24 +100,6 @@ static bool fd_ft_simd_bin_opcode_info(uint8_t prefix0, uint8_t prefix2,
         }
         *id = dt_X86_INS_PSIGND;
         return true;
-    case 0x1c:
-        if (!is_double) {
-            return false;
-        }
-        *id = dt_X86_INS_PABSB;
-        return true;
-    case 0x1d:
-        if (!is_double) {
-            return false;
-        }
-        *id = dt_X86_INS_PABSW;
-        return true;
-    case 0x1e:
-        if (!is_double) {
-            return false;
-        }
-        *id = dt_X86_INS_PABSD;
-        return true;
     case 0x28:
         if (!is_double) {
             return false;
@@ -920,6 +902,13 @@ static bool fd_ft_sse38_opcode_info(uint8_t opcode, FastTemplateKind *kind,
     case 0x0b:
         *kind = FT_SIMD_MADD_XMM_XMM;
         *id = dt_X86_INS_PMULHRSW;
+        return true;
+    case 0x1c:
+    case 0x1d:
+    case 0x1e:
+        *kind = FT_SIMD_BIN_XMM_XMMM;
+        *id = opcode == 0x1c ? dt_X86_INS_PABSB :
+              opcode == 0x1d ? dt_X86_INS_PABSW : dt_X86_INS_PABSD;
         return true;
     case 0x20:
         *kind = FT_PMOVX_XMM_XMMM;

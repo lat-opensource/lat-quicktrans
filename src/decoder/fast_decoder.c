@@ -229,6 +229,13 @@ static void determine_sizes(FDState *s)
     }
 }
 
+/* PUSH defaults to a full stack slot in long mode. An effective REX.W
+ * overrides 66; determine_sizes has already resolved the prefix order. */
+static inline int fd_push_width(const FDState *s)
+{
+    return s->dflag == 16 ? 16 : s->mode ? 64 : 32;
+}
+
 /* Generic memory address decoder (for Grp1/2/3/C7 etc.), exported for SSE */
 static void fd_set_segment(FDState *s, dt_cs_x86_op *opnd)
 {
@@ -254,6 +261,10 @@ void fd_set_segment_s(FDState *s, void *opnd)
     fd_set_segment(s, (dt_cs_x86_op *)opnd);
 }
 
+#if defined(QUICKTRANS_LATU_I386) || defined(QUICKTRANS_LATU)
+#include "quicktrans/detail/i386-address.h"
+#endif
+
 int fd_decode_mem_addr(FDState *s, dt_cs_x86_op *opnd,
                                int mod, int rm_raw, int *out_base, int *out_index)
 {
@@ -263,6 +274,23 @@ int fd_decode_mem_addr(FDState *s, dt_cs_x86_op *opnd,
     opnd->mem.index = dt_X86_REG_INVALID;
     opnd->mem.disp = 0;
 
+#if defined(QUICKTRANS_LATU_I386) || defined(QUICKTRANS_LATU)
+    if (s->aflag == 16) {
+        ft_i386_address_regs(mod, rm_raw, &base, &index);
+        if (mod == 1) {
+            int byte = fd_read_byte(s);
+            if (byte < 0) {
+                return -1;
+            }
+            opnd->mem.disp = (int8_t)byte;
+        } else if (base < 0 || mod == 2) {
+            if (s->pos + 2 > s->code_size) {
+                return -1;
+            }
+            opnd->mem.disp = (int16_t)fd_read_imm16(s);
+        }
+    } else
+#endif
     if (s->aflag == 64 || s->aflag == 32) {
         if (rm_raw == 4) {
             int sib = fd_read_byte(s);
@@ -273,6 +301,14 @@ int fd_decode_mem_addr(FDState *s, dt_cs_x86_op *opnd,
             base = (sib & 7) | s->rex_b;
             havesib = 1;
         }
+#ifdef QUICKTRANS_LATU_I386
+        /* Leave the immediately following operand at its true byte offset. */
+        int disp_bytes = (mod == 2 || (mod == 0 && (base & 7) == 5)) ? 4 :
+                         mod == 1 ? 1 : 0;
+        if (s->code_size - s->pos < disp_bytes) {
+            return -1;
+        }
+#endif
         switch (mod) {
         case 0:
             if ((base & 7) == 5) {
@@ -475,6 +511,13 @@ static int decode_reg_reg_alu(FDState *s, struct la_dt_insn *info,
 
     return 1;
 }
+
+static bool fd_opsize_hint_prefix(const FDState *s)
+{
+    return s->prefix[0] == 0 && s->prefix[2] == dt_X86_PREFIX_OPSIZE;
+}
+
+static int decode_hint_nop(FDState *s, struct la_dt_insn *info);
 
 static int decode_reg_reg_alu8(FDState *s, struct la_dt_insn *info,
                                unsigned int ins_id, int swap_operands)
@@ -1098,7 +1141,7 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
         int reg_num = (op & 7) | s->rex_b;
         info->id = dt_X86_INS_PUSH;
         info->x86.op_count = 1;
-        int push_size = s->mode ? 64 : s->dflag;
+        int push_size = fd_push_width(s);
         opnd_write_reg(&info->x86.operands[0], push_size, reg_num);
         info->x86.operands[0].access = 0;
         return 1;
@@ -1285,7 +1328,7 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
         else if (op_ext == 4) info->id = dt_X86_INS_JMP;
         else                  info->id = dt_X86_INS_PUSH;
         info->x86.op_count = 1;
-        int push_sz = (s->mode && s->prefix[2] != dt_X86_PREFIX_OPSIZE) ? 64 : s->dflag;
+        int push_sz = fd_push_width(s);
         int reg_sz = (op_ext == 2 || op_ext == 4) ? (s->mode ? 64 : s->dflag)
                    : (op_ext == 6) ? push_sz : s->dflag;
         int mem_sz = (op_ext == 2 || op_ext == 4) ? (s->mode ? 8 : s->dflag / 8)
@@ -1744,12 +1787,24 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
             info->x86.operands[0].avx_bcast = dt_X86_AVX_BCAST_INVALID;
             info->x86.operands[0].avx_zero_opmask = 0;
             int rm_r = modrm & 7;
+#ifdef QUICKTRANS_LATU_I386
+            if (fd_decode_mem_addr(s, &info->x86.operands[0], mod_val,
+                                   rm_r, NULL, NULL) < 0) {
+                return 0;
+            }
+#else
             fd_decode_mem_addr(s, &info->x86.operands[0], mod_val, rm_r, NULL, NULL);
+#endif
         }
         info->x86.operands[0].access = 0;
 
         int64_t imm;
         if (op == 0x83 || op == 0x80) {
+#ifdef QUICKTRANS_LATU_I386
+            if (s->pos == s->code_size) {
+                return 0;
+            }
+#endif
             int i8 = (int8_t)fd_read_imm8(s);
             if (dfl == 8) {
                 imm = (int64_t)(uint8_t)i8;
@@ -2018,8 +2073,11 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
     case 0x6a: {
         info->id = dt_X86_INS_PUSH;
         info->x86.op_count = 1;
+        if (s->pos >= s->code_size) {
+            return 0;
+        }
         int64_t imm = (int8_t)fd_read_imm8(s);
-        opnd_write_imm(&info->x86.operands[0], s->mode ? 64 : s->dflag, imm);
+        opnd_write_imm(&info->x86.operands[0], fd_push_width(s), imm);
         info->x86.operands[0].access = 0;
         return 1;
     }
@@ -2028,12 +2086,15 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
     case 0x68: {
         info->id = dt_X86_INS_PUSH;
         info->x86.op_count = 1;
-        bool is_16bit = s->prefix[2] == dt_X86_PREFIX_OPSIZE;
+        bool is_16bit = s->dflag == 16;
+        if (s->pos + (is_16bit ? 2 : 4) > s->code_size) {
+            return 0;
+        }
         int64_t imm = is_16bit ? (int16_t)fd_read_imm16(s) :
                                  (int32_t)fd_read_imm32(s);
 
         opnd_write_imm(&info->x86.operands[0],
-                       is_16bit ? 16 : (s->mode ? 64 : s->dflag), imm);
+                       fd_push_width(s), imm);
         info->x86.operands[0].access = 0;
         return 1;
     }
@@ -2221,6 +2282,9 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
     case 0x11c: {
         int mod_val;
 
+        if (fd_opsize_hint_prefix(s)) {
+            return decode_hint_nop(s, info);
+        }
         if (s->prefix[0] != 0 || s->prefix[2] != 0) {
             return 0;
         }
@@ -2304,7 +2368,13 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
     }
 
     /* ----- 0x0F-prefixed instructions ----- */
+    case 0x11d:
+        return fd_opsize_hint_prefix(s) && decode_hint_nop(s, info);
+
     case 0x11e: /* ENDBR32/ENDBR64 */
+        if (fd_opsize_hint_prefix(s)) {
+            return decode_hint_nop(s, info);
+        }
         info->id = dt_X86_INS_NOP;
         info->x86.op_count = 0;
         modrm = fd_read_byte(s);
@@ -2414,6 +2484,17 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
         int op_ext  = (modrm >> 3) & 7;
         info->x86.modrm = modrm;
         if (mod_val == 3) {
+            if (op_ext == 6 && s->prefix[0] == dt_X86_PREFIX_REP) {
+                info->id = dt_X86_INS_UMONITOR;
+                info->x86.op_count = 1;
+                opnd_write_reg(&info->x86.operands[0], s->aflag,
+                               (modrm & 7) | s->rex_b);
+                info->x86.operands[0].access = dt_CS_AC_READ;
+                return 1;
+            }
+            if (op_ext == 6 && (s->prefix[0] || s->prefix[2])) {
+                return 0;
+            }
             /* Fence instructions (no memory operand) */
             info->x86.op_count = 0;
             if (op_ext == 5)      info->id = dt_X86_INS_LFENCE;
@@ -2794,7 +2875,6 @@ static int dispatch_instruction(FDState *s, int op, struct la_dt_insn *info)
 
     /* SSE instructions — dispatched to fast_decoder_sse.c */
     case 0x110 ... 0x11b:
-    case 0x11d:
     case 0x120 ... 0x129:
     case 0x12b ... 0x12b:
     case 0x12e ... 0x141:
@@ -2926,6 +3006,11 @@ static int fast_decoder_get_internal(const uint8_t *code, size_t code_size,
 
 
     /* Dispatch instruction-specific decoding */
+#ifdef QUICKTRANS_LATU_I386
+    if (op == 0x82 && !s.mode) {
+        op = 0x80;
+    }
+#endif
     if (!dispatch_instruction(&s, op, info))
         return 0;
 
@@ -2958,6 +3043,24 @@ int fast_decoder_get_primary(const uint8_t *code, size_t code_size,
 }
 
 #include "fast_decoder_ft.inc.c"
+
+static int decode_hint_nop(FDState *s, struct la_dt_insn *info)
+{
+    /* Consume the same ModR/M, SIB and displacement as the fast decoder.
+     * The ordinary ALU operand reader does not reject all truncated inputs. */
+    FDState bounds = *s;
+    FastTemplateFields fields = {0};
+#if defined(QUICKTRANS_LATU_I386) || defined(QUICKTRANS_LATU)
+    fields.addr16 = s->aflag == 16;
+#endif
+    if (!fd_ft_read_modrm(&bounds, &fields) ||
+        !decode_reg_reg_alu(s, info, dt_X86_INS_NOP, 0)) {
+        return 0;
+    }
+    info->x86.operands[0].access = 0;
+    return 1;
+}
+
 
 int fast_decoder_get_template(const uint8_t *code, size_t code_size,
                               uint64_t address,
