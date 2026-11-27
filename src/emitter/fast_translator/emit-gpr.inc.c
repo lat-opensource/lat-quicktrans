@@ -334,8 +334,35 @@ static int ft_emit_mov_segment_template(const FastTemplateFields *fields, Transl
         FT_LA_BSTRPICK_D_EMIT(&out, la_t2, src, 15, 0);
         ft_emit_latu_store_seg(&out, seg);
         return (out - code);
+#elif defined(CONFIG_SOFTMMU)
+        int src;
+        if (!tb || !(tb->flags & HF_PE_MASK) || (tb->flags & HF_VM_MASK) ||
+            !ft_emit_load_rm16(&out, fields, pc, &src)) {
+            return 0;
+        }
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t0, src, 15, 0);
+        ft_emit_store_env(&out, la_t0, offsetof(CPUX86State, tmparea[0]),
+                          FT_LA_OPCODE_ST_D);
+        ft_emit_li64(&out, la_t0, pc);
+        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv), FT_LA_OPCODE_ST_D);
+        bool static_context = ft_emit_nofp_helper_prologue(&out);
+        ft_emit_cpu_env_ptr(&out, la_a0);
+        ft_emit_li32(&out, la_a1, seg);
+        ft_emit_load_env(&out, la_a2, offsetof(CPUX86State, tmparea[0]),
+                         FT_LA_OPCODE_LD_D);
+        ft_emit_default_helper_call(&out, (void *)helper_load_seg, 1u << 0, static_context);
+        ft_emit_nofp_helper_epilogue(&out, static_context);
+        if (seg == R_SS && !(tb->flags & HF_INHIBIT_IRQ_MASK)) {
+            ft_emit_load_env(&out, la_t0, ft_lsenv_offset_of_hflags(lsenv),
+                             FT_LA_OPCODE_LD_WU);
+            FT_LA_ORI_EMIT(&out, la_t0, la_t0, HF_INHIBIT_IRQ_MASK);
+            ft_emit_store_env(&out, la_t0, ft_lsenv_offset_of_hflags(lsenv),
+                              FT_LA_OPCODE_ST_W);
+        }
+        ft_emit_li64(&out, la_t0, pc + fields->size);
+        ft_emit_tu_indirect_dispatch_exit(tb, &out, la_t0, la_t1);
+        return out - code;
 #else
-        /* System mode must reload the descriptor cache via helper_load_seg. */
         return 0;
 #endif
     }

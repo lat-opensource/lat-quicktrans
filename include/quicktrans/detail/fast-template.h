@@ -646,6 +646,8 @@ typedef enum FastTemplateKind {
     FT_BNDMOV,
     FT_MOV_ACC_MOFFS,
     FT_MOV_MOFFS_ACC,
+    FT_INVPCID,
+    FT_MOV_CR,
     FT_KIND_COUNT,
 } FastTemplateKind;
 
@@ -809,6 +811,7 @@ typedef struct FastTemplateFields {
     bool direct_float_result;
     bool direct_float_xx;
     bool addr32;
+    bool addr64;
     bool skip_flags;
     /* Ordinary LATU TB analysis only; false at every other entry. */
     bool omit_zext32;

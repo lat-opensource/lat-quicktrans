@@ -163,6 +163,7 @@ static void fd_ft_init_fields(FastTemplateFields *fields,
     fields->direct_float_result = false;
     fields->direct_float_xx = false;
     fields->addr32 = s->aflag == 32;
+    fields->addr64 = s->aflag == 64;
     fields->skip_flags = false;
     fields->omit_zext32 = false;
     fields->scalar_direct_dst = false;
@@ -513,6 +514,8 @@ static const uint8_t fd_ft_two_byte_extra_dispatch[256] = {
     [0x1a ... 0x1b] = FD_FT_FAMILY_CONTROL,
     [0x1c] = FD_FT_FAMILY_CONTROL,
     [0x1e] = FD_FT_FAMILY_CONTROL,
+    [0x20] = FD_FT_FAMILY_CONTROL,
+    [0x22] = FD_FT_FAMILY_CONTROL,
     [0x1f] = FD_FT_FAMILY_GPR,
     [0x31] = FD_FT_FAMILY_CONTROL,
     [0x30] = FD_FT_FAMILY_CONTROL,
