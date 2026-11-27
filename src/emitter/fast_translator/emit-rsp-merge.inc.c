@@ -380,7 +380,7 @@ static bool ft_rsp_merge_transparent(const FastTemplateFields *f, int pending,
         f->direct_cmp_lhs_gpr >= 0 || f->direct_cmp_rhs_gpr >= 0 ||
         f->direct_bit_index_gpr >= 0 || f->direct_bit_index_imm >= 0 ||
         f->direct_branch_kind != FT_DIRECT_BRANCH_NONE ||
-        f->direct_float_result || f->direct_float_xx ||
+        f->direct_float_xx ||
         (f->prefix0 == dt_X86_PREFIX_LOCK &&
          !(f->modrm_mod != 3 &&
            (f->kind == FT_XCHG_RM8_R8 || f->kind == FT_XCHG_RM32_R32 ||

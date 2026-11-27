@@ -60,7 +60,7 @@ static void ft_analyze_xmm_high_step(FastTemplateFields *f,
         f->direct_cmp_lhs_gpr >= 0 || f->direct_cmp_rhs_gpr >= 0 ||
         f->direct_bit_index_gpr >= 0 || f->direct_bit_index_imm >= 0 ||
         f->direct_branch_kind != FT_DIRECT_BRANCH_NONE ||
-        f->direct_float_result || f->direct_float_xx) {
+        f->direct_float_xx) {
         *need_lanes = FT_XMM_LANES_ALL;
         return;
     }

@@ -932,7 +932,10 @@ static FtEmitCacheKey ft_emit_cache_key(const FastTemplateFields *fields)
                 ((uint64_t)(uint8_t)fields->direct_bit_index_imm << 56),
             (uint64_t)fields->instptn_div_kind |
                 ((uint64_t)fields->instptn_skip << 8) |
-                ((uint64_t)fields->direct_float_result << 9) |
+                ((uint64_t)fields->omit_float_eflags << 9) |
+#ifdef QUICKTRANS_LATU_I386
+                ((uint64_t)fields->addr16 << 32) |
+#endif
                 ((uint64_t)fields->direct_float_xx << 10) |
                 ((uint64_t)fields->omit_zext32 << 11) |
                 ((uint64_t)fields->scalar_direct_dst << 12) |
@@ -1539,7 +1542,7 @@ static uint8_t ft_analyze_tb_flags(FastTemplateFields *fields,
                                    const FastTemplateRuntimeInfo **meta,
                                    int count, unsigned int candidates,
                                    bool analyze_gpr_high,
-                                   bool analyze_xmm_high);
+                                   bool allow_ordinary_lookahead, TranslationBlock *tb);
 static bool ft_direct_alu_result_gpr(const FastTemplateFields *alu, int *dst)
 {
     if (alu->alu_width == 8) {
@@ -2196,7 +2199,7 @@ static FastTemplateEflagMasks ft_template_eflag_masks(
     }
 
     if ((fields->kind == FT_JCC_REL || fields->kind == FT_SETCC_RM8) &&
-        fields->direct_float_result) {
+        fields->direct_float_xx) {
         masks.use = 0;
         return masks;
     }
@@ -2205,11 +2208,22 @@ static FastTemplateEflagMasks ft_template_eflag_masks(
          fields->kind == FT_CMOV_R32_RM32 ||
          fields->kind == FT_CMOV_R16_RM16) &&
         fields->direct_cmp_lhs_gpr >= 0) {
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+        /* A faulting memory consumer observes the complete preceding flags. */
+        masks.use = fields->pattern_inputs == FT_PATTERN_FLAGS ? FT_EFLAGS_ALL : 0;
+#else
         masks.use = 0;
+#endif
         return masks;
     }
 
     switch (fields->id) {
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    case dt_X86_INS_XGETBV:
+        /* An invalid index or disabled OSXSAVE exposes the input flags. */
+        masks.use |= FT_EFLAGS_ALL;
+        break;
+#endif
     case dt_X86_INS_ARPL:
         masks.def |= ZF_USEDEF_BIT;
         break;
@@ -2251,6 +2265,15 @@ static FastTemplateEflagMasks ft_template_eflag_masks(
         masks.use |= OF_USEDEF_BIT;
         masks.def |= OF_USEDEF_BIT;
         break;
+    case dt_X86_INS_NEG:
+        masks.def |= FT_EFLAGS_ALL;
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        /* A locked read or write fault exposes the incoming guest flags. */
+        if (fields->modrm_mod != 3 && fields->prefix0 == dt_X86_PREFIX_LOCK) {
+            masks.use |= FT_EFLAGS_ALL;
+        }
+#endif
+        break;
     case dt_X86_INS_ADC:
     case dt_X86_INS_SBB:
         masks.use |= CF_USEDEF_BIT;
@@ -2263,7 +2286,6 @@ static FastTemplateEflagMasks ft_template_eflag_masks(
     case dt_X86_INS_CMPSD:
     case dt_X86_INS_CMPSQ:
     case dt_X86_INS_CMPSW:
-    case dt_X86_INS_NEG:
     case dt_X86_INS_OR:
     case dt_X86_INS_SCASB:
     case dt_X86_INS_SCASD:
@@ -2295,8 +2317,19 @@ static FastTemplateEflagMasks ft_template_eflag_masks(
     case dt_X86_INS_BSR:
         masks.def |= ZF_USEDEF_BIT;
         break;
-    case dt_X86_INS_BT:
     case dt_X86_INS_BTC:
+#if defined(QUICKTRANS_LATU_I386) && defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        if (ft_i386_btc_base32(fields)) {
+            /* The saved flags on either a read or write fault are inputs. */
+            masks.use |= FT_EFLAGS_ALL;
+        }
+#elif defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        if (ft_btc_fs_wide(fields)) {
+            masks.use |= FT_EFLAGS_ALL;
+        }
+#endif
+        /* fall through */
+    case dt_X86_INS_BT:
     case dt_X86_INS_BTR:
     case dt_X86_INS_BTS:
     case dt_X86_INS_CLC:
@@ -2451,6 +2484,7 @@ static bool ft_cl_shift_preserves_flags(const FastTemplateFields *fields)
 #define FT_INSTPTN_SUB_XX_JCC       (1ULL << 31)
 #define FT_INSTPTN_SHR_XX_JCC       (1ULL << 32)
 #define FT_INSTPTN_DEC_JCC          (1ULL << 33)
+#define FT_INSTPTN_NEG_CMOVCC       (1ULL << 34)
 
 static bool ft_instptn_enabled(uint64_t bit)
 {
@@ -2464,6 +2498,8 @@ static bool ft_instptn_enabled(uint64_t bit)
     switch (bit) {
     case FT_INSTPTN_SUB_JCC:
         return (mask & (1u << 21)) != 0;
+    case FT_INSTPTN_NEG_CMOVCC:
+        return (mask & (1u << 23)) != 0;
     case FT_INSTPTN_SHR_JCC:
         return (mask & (1u << 24)) != 0;
     case FT_INSTPTN_AND_JCC:
@@ -2477,22 +2513,22 @@ static bool ft_instptn_enabled(uint64_t bit)
 }
 
 static void ft_analyze_div_patterns(FastTemplateFields *fields, int count);
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+static void ft_analyze_sub_order(FastTemplateFields *sub, FastTemplateFields *jcc);
+#endif
 #ifndef CONFIG_SOFTMMU
 static void ft_analyze_direct_jcc_gap(
     FastTemplateFields *fields, const FastTemplateRuntimeInfo **meta,
     int count);
-static void ft_analyze_direct_xxcc(
-    FastTemplateFields *fields, const FastTemplateRuntimeInfo **meta,
-    int count);
+static void ft_analyze_direct_xxcc(FastTemplateFields *fields, int count);
 #endif
-static void ft_analyze_float_jcc(FastTemplateFields *fields, int count);
-static void ft_analyze_float_xx_jcc(FastTemplateFields *fields,
-                                    const FastTemplateRuntimeInfo **meta,
-                                    int count);
+static void ft_analyze_float_jcc(FastTemplateFields *fields,
+                                 const FastTemplateRuntimeInfo **meta,
+                                 int count, TranslationBlock *tb);
 static void ft_analyze_ucomisd_seta(FastTemplateFields *fields, int count);
 static void ft_analyze_cmp_sbb(FastTemplateFields *fields, int count);
-#ifdef CONFIG_SOFTMMU
 #include "lats-pattern-gap.h"
+#ifdef CONFIG_SOFTMMU
 static void ft_lats_analyze_jcc(FastTemplateFields *fields,
                                 const FastTemplateRuntimeInfo **meta, int count);
 static void ft_lats_analyze_conditions(FastTemplateFields *fields, int count);
@@ -2505,7 +2541,14 @@ enum {
     FT_ANALYZE_SBB = 8,
     FT_ANALYZE_RSP = 16,
     FT_ANALYZE_XMM_HIGH = 32,
+#ifdef QUICKTRANS_LATU_I386
+    FT_ANALYZE_I386_LOGIC_LOAD = 64,
+    FT_ANALYZE_I386_BTR32 = 128,
+    FT_ANALYZE_I386_EAX_LOAD = 256,
+    FT_ANALYZE_ALL = 511,
+#else
     FT_ANALYZE_ALL = 63,
+#endif
 };
 
 #define FT_WITH_RSP_MERGE 1
@@ -2523,6 +2566,23 @@ enum {
 #endif
 
 #include "analyze-gpr-high.inc.c"
+
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_FLAG_REDUCTION)
+static bool ft_register_overwrites_flags(const FastTemplateFields *f)
+{
+    if (f->modrm_mod != 3 || f->prefix0 == dt_X86_PREFIX_LOCK ||
+        (f->alu_form != FT_ALU_FORM_RM_R && f->alu_form != FT_ALU_FORM_R_RM)) {
+        return false;
+    }
+    switch (f->alu_op) {
+    case FT_ALU_ADD: case FT_ALU_SUB: case FT_ALU_CMP:
+    case FT_ALU_XOR: case FT_ALU_OR: case FT_ALU_AND: case FT_ALU_TEST:
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
 
 #ifdef CONFIG_SOFTMMU
 static bool ft_insn_may_fault(const FastTemplateFields *fields)
@@ -2617,52 +2677,67 @@ static uint8_t ft_analyze_tb_flags(FastTemplateFields *fields,
                                    const FastTemplateRuntimeInfo **meta,
                                    int count, unsigned int candidates,
                                    bool analyze_gpr_high,
-                                   bool analyze_xmm_high)
+                                   bool allow_ordinary_lookahead, TranslationBlock *tb)
 {
     uint8_t pending = FT_EFLAGS_ALL;
     bool trace_opt = ft_primary_trace_opt_enabled();
 #if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
+#ifdef QUICKTRANS_LATU_I386
+    int next_alu_dst = -1;
+    bool fold_i386_writes = analyze_gpr_high && count > 1 &&
+        (!option_instptn || (!(candidates & (FT_ANALYZE_FLOAT | FT_ANALYZE_XXCC |
+                                              FT_ANALYZE_DIV | FT_ANALYZE_SBB)) &&
+                             fields[count - 1].kind != FT_JCC_REL));
+#else
     uint32_t need_hi = FT_GPR_HIGH_ALL;
+#endif
 #else
     (void)analyze_gpr_high;
 #endif
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
     !defined(CONFIG_LATX_AVX_OPT)
     uint64_t need_xmm_lanes = FT_XMM_LANES_ALL;
-    analyze_xmm_high &= (candidates & FT_ANALYZE_XMM_HIGH) != 0;
+    bool analyze_xmm_high = allow_ordinary_lookahead &&
+                            (candidates & FT_ANALYZE_XMM_HIGH) != 0;
 #else
-    (void)analyze_xmm_high;
+    (void)allow_ordinary_lookahead;
 #endif
 
 #ifdef QUICKTRANS_LATU
     /* One TB-level gate avoids scans when all patterns are disabled. */
     if (option_instptn) {
 #endif
+    if (candidates & FT_ANALYZE_FLOAT) {
+        ft_analyze_float_jcc(fields, meta, count, tb);
+        if (candidates & FT_ANALYZE_XXCC) {
+            ft_analyze_ucomisd_seta(fields, count);
+        }
+    }
 #ifdef CONFIG_SOFTMMU
     if (option_instptn && count > 1 && fields[count - 1].kind == FT_JCC_REL) {
         ft_lats_analyze_jcc(fields, meta, count);
     }
 #else
-    if (count > 1 && fields[count - 1].kind == FT_JCC_REL) {
+    if (count > 1 && fields[count - 1].kind == FT_JCC_REL &&
+        !fields[count - 1].direct_float_xx) {
         ft_analyze_direct_jcc_pair(&fields[count - 2], &fields[count - 1],
                                    false);
+#ifdef QUICKTRANS_LATU
+        if (allow_ordinary_lookahead && fields[count - 2].alu_op == FT_ALU_SUB &&
+            fields[count - 1].direct_cmp_lhs_gpr < 0) {
+            ft_analyze_sub_order(&fields[count - 2], &fields[count - 1]);
+        }
+#endif
         if (fields[count - 1].direct_cmp_lhs_gpr < 0) {
             ft_analyze_direct_jcc_gap(fields, meta, count);
         }
     }
     if (candidates & FT_ANALYZE_XXCC) {
-        ft_analyze_direct_xxcc(fields, meta, count);
+        ft_analyze_direct_xxcc(fields, count);
     }
 #endif
     if (candidates & FT_ANALYZE_DIV) {
         ft_analyze_div_patterns(fields, count);
-    }
-    if (candidates & FT_ANALYZE_FLOAT) {
-        ft_analyze_float_jcc(fields, count);
-        ft_analyze_float_xx_jcc(fields, meta, count);
-        if (candidates & FT_ANALYZE_XXCC) {
-            ft_analyze_ucomisd_seta(fields, count);
-        }
     }
     if (candidates & FT_ANALYZE_SBB) {
         ft_analyze_cmp_sbb(fields, count);
@@ -2695,9 +2770,23 @@ static uint8_t ft_analyze_tb_flags(FastTemplateFields *fields,
 #endif
         );
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#ifdef CONFIG_LATX_FLAG_REDUCTION
+        if (fields[i].kind == FT_SIMD_SCALAR_CMP_XMM_XMMM && option_flag_reduction &&
+            allow_ordinary_lookahead && i + 1 < count) {
+            fields[i].omit_float_eflags = ft_register_overwrites_flags(&fields[i + 1]);
+        }
+#endif
         /* Pattern marking above must finish before deriving GPR demands. */
+#ifdef QUICKTRANS_LATU_I386
+        /* An adjacent write to the same register consumes only its low half.
+         * Each unrecognized instruction breaks this chain. */
+        int dst = fold_i386_writes ? ft_i386_alu32_dst(&fields[i], meta[i]) : -1;
+        fields[i].omit_zext32 = dst >= 0 && dst == next_alu_dst;
+        next_alu_dst = dst;
+#else
         ft_analyze_gpr_high_step(&fields[i], meta[i], &need_hi,
                                  analyze_gpr_high);
+#endif
 #elif defined(CONFIG_SOFTMMU)
         ft_analyze_gpr_high_step(&fields[i], meta[i], &need_hi, analyze_gpr_high);
 #else
@@ -2728,7 +2817,7 @@ static uint8_t ft_analyze_tb_flags(FastTemplateFields *fields,
                     "width=%u mod=%u rm=%u reg=%u imm=%d direct_lhs=%d "
                     "direct_rhs=%d direct_kind=%u bit_reg=%d bit_imm=%d "
                     "instptn=0x%llx use=0x%x def=0x%x pending_before=0x%x "
-                    "float_result=%d float_xx=%d "
+                    "omit_float_eflags=%d float_xx=%d "
                     "live_def=0x%x skip=%d omit_zext32=%d scalar_direct_dst=%d\n",
                     (unsigned long)fields[i].address, fields[i].id,
                     fields[i].kind, fields[i].alu_op, fields[i].alu_form,
@@ -2745,7 +2834,7 @@ static uint8_t ft_analyze_tb_flags(FastTemplateFields *fields,
                     (unsigned long long)option_instptn,
 #endif
                     masks.use, masks.def, pending,
-                    fields[i].direct_float_result,
+                    fields[i].omit_float_eflags,
                     fields[i].direct_float_xx, live_def,
                     fields[i].skip_flags, fields[i].omit_zext32,
                     fields[i].scalar_direct_dst);
@@ -2762,6 +2851,52 @@ static uint8_t ft_analyze_tb_flags(FastTemplateFields *fields,
         }
 #endif
     }
+#ifdef QUICKTRANS_LATU_I386
+    if (analyze_gpr_high && count > 1 && (candidates & FT_ANALYZE_I386_BTR32)) {
+        int previous = ft_i386_btr32_dst(&fields[0], meta[0]);
+
+        for (int i = 1; i < count; ++i) {
+            int dst = ft_i386_btr32_dst(&fields[i], meta[i]);
+
+            /* The first BTR clears the high half. A BTR only clears bits,
+             * so a following same-destination BTR keeps that half zero. */
+            if (dst >= 0 && dst == previous &&
+                fields[i].kind == fields[i - 1].kind) {
+                fields[i].omit_zext32 = true;
+            }
+            previous = dst;
+        }
+    }
+    if (fold_i386_writes && !trace_opt &&
+        (candidates & FT_ANALYZE_I386_LOGIC_LOAD)) {
+        int previous = -1;
+        for (int i = 0; i < count; ++i) {
+            int dst = ft_i386_logic_load_dst(&fields[i], meta[i]);
+            if (dst >= 0 && dst == previous) {
+                fields[i].omit_zext32 = true;
+            }
+            previous = dst;
+        }
+    }
+    if (fold_i386_writes && !trace_opt &&
+        (candidates & FT_ANALYZE_I386_EAX_LOAD)) {
+        int previous = -1;
+
+        for (int i = 0; i < count; ++i) {
+            int base = fields[i].kind == FT_ALU_R_RM &&
+                       ft_i386_eax_mem_addsub(&fields[i]) ?
+                       fields[i].modrm_rm : -1;
+
+            if (base >= 0 && base == previous) {
+                if (fields[i - 1].pattern_inputs == FT_PATTERN_NONE) {
+                    fields[i - 1].pattern_inputs = FT_PATTERN_I386_EAX_LOAD_FIRST;
+                }
+                fields[i].pattern_inputs = FT_PATTERN_I386_EAX_LOAD_NEXT;
+            }
+            previous = base;
+        }
+    }
+#endif
     return pending;
 }
 
@@ -2785,11 +2920,8 @@ static bool ft_direct_jcc_kind(int id, FastDirectBranchKind *kind)
 static bool ft_direct_alu_reg_operands(const FastTemplateFields *alu,
                                        int *lhs, int *rhs)
 {
-    if ((alu->alu_form == FT_ALU_FORM_RM_R
-#ifdef CONFIG_SOFTMMU
-         || alu->alu_form == FT_ALU_FORM_R_RM
-#endif
-        ) && alu->modrm_mod == 3 &&
+    if ((alu->alu_form == FT_ALU_FORM_RM_R ||
+         alu->alu_form == FT_ALU_FORM_R_RM) && alu->modrm_mod == 3 &&
         alu->modrm_rm_index < GPR_NUM && alu->modrm_reg_index < GPR_NUM &&
         !(alu->alu_width == 8 &&
           (ft_modrm_rm_is_high8(alu) || ft_modrm_reg_is_high8(alu)))) {
@@ -2800,6 +2932,30 @@ static bool ft_direct_alu_reg_operands(const FastTemplateFields *alu,
     }
     return false;
 }
+
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+static void ft_analyze_sub_order(FastTemplateFields *sub, FastTemplateFields *jcc)
+{
+    FastDirectBranchKind kind;
+    int lhs, rhs;
+
+    if (sub->prefix0 == dt_X86_PREFIX_LOCK ||
+        !ft_instptn_enabled(FT_INSTPTN_SUB_JCC) ||
+        !ft_direct_jcc_kind(jcc->id, &kind) ||
+        kind < FT_DIRECT_BRANCH_LT || kind > FT_DIRECT_BRANCH_GTU ||
+        !ft_direct_alu_reg_operands(sub, &lhs, &rhs)) {
+        return;
+    }
+    /* Ordered x86 conditions compare the original operands, including on
+     * signed overflow. Only the destination changes before the adjacent Jcc. */
+    sub->pattern_inputs = FT_PATTERN_SAVE_REGS;
+    jcc->pattern_inputs = FT_PATTERN_CMP_REGS;
+    jcc->direct_cmp_lhs_gpr = lhs;
+    jcc->direct_cmp_rhs_gpr = rhs;
+    jcc->direct_cmp_width = sub->alu_width;
+    jcc->direct_branch_kind = kind;
+}
+#endif
 
 static void ft_analyze_cmp_sbb(FastTemplateFields *fields, int count)
 {
@@ -2843,11 +2999,7 @@ static void ft_analyze_ucomisd_seta(FastTemplateFields *fields, int count)
             continue;
         }
         head->direct_branch_kind = FT_DIRECT_BRANCH_GTU;
-#ifdef CONFIG_SOFTMMU
         head->direct_float_xx = tail->direct_float_xx = true;
-#else
-        tail->direct_float_result = true;
-#endif
     }
 }
 
@@ -2860,130 +3012,144 @@ static bool ft_float_jcc_kind(int id, FastDirectBranchKind *kind)
     case dt_X86_INS_JAE: *kind = FT_DIRECT_BRANCH_GEU; return true;
     case dt_X86_INS_JBE: *kind = FT_DIRECT_BRANCH_LEU; return true;
     case dt_X86_INS_JA:  *kind = FT_DIRECT_BRANCH_GTU; return true;
-#ifdef CONFIG_SOFTMMU
     /* COMIS clears SF and OF, so LE and G depend only on ZF. */
     case dt_X86_INS_JLE: *kind = FT_DIRECT_BRANCH_EQ; return true;
     case dt_X86_INS_JG:  *kind = FT_DIRECT_BRANCH_NE; return true;
     case dt_X86_INS_JL:  *kind = FT_DIRECT_BRANCH_NEVER; return true;
     case dt_X86_INS_JGE: *kind = FT_DIRECT_BRANCH_ALWAYS; return true;
-#endif
-    /* The LATS end-of-block scanner does not admit JP or JNP. */
+    /* The legacy end-of-block scanner does not admit JP or JNP. */
     default: return false;
     }
 }
 
-static void ft_analyze_float_jcc(FastTemplateFields *fields, int count)
-{
-    if (count < 2) return;
-    FastTemplateFields *head = &fields[count - 2];
-    FastTemplateFields *tail = &fields[count - 1];
-    FastDirectBranchKind kind;
-    uint64_t bit;
-
-    if (head->kind != FT_SIMD_SCALAR_CMP_XMM_XMMM ||
-        tail->kind != FT_JCC_REL || !ft_float_jcc_kind(tail->id, &kind)) {
-        return;
-    }
-    switch (head->id) {
-    case dt_X86_INS_COMISD: bit = FT_INSTPTN_COMISD_JCC; break;
-    case dt_X86_INS_COMISS: bit = FT_INSTPTN_COMISS_JCC; break;
-    case dt_X86_INS_UCOMISD: bit = FT_INSTPTN_UCOMISD_JCC; break;
-    case dt_X86_INS_UCOMISS: bit = FT_INSTPTN_UCOMISS_JCC; break;
-    default: return;
-    }
-    if (!ft_instptn_enabled(bit)) return;
-    head->direct_branch_kind = kind;
 #ifdef CONFIG_SOFTMMU
-    head->direct_float_xx = tail->direct_float_xx = true;
-    tail->direct_branch_kind = kind;
-#else
-    tail->direct_float_result = true;
-#endif
-}
-
 static bool ft_float_gap_preserves_fcc(const FastTemplateFields *f)
 {
     switch (f->kind) {
     case FT_NOP_MULTI:
     case FT_MOV_R32_IMM32:
     case FT_LEA_R64_M:
-    case FT_MOV_RM64_R64:
-    case FT_MOV_RM32_R32:
     case FT_MOV_R64_RM64:
     case FT_MOV_R32_RM32:
+        return true;
+    case FT_MOV_RM64_R64:
+    case FT_MOV_RM32_R32:
         return true;
     default:
         return false;
     }
 }
 
-static void ft_analyze_float_xx_jcc(FastTemplateFields *fields,
-                                    const FastTemplateRuntimeInfo **meta,
-                                    int count)
-{
-#ifndef CONFIG_SOFTMMU
-    (void)fields;
-    (void)meta;
-    (void)count;
-    return;
 #else
-    if (count < 3) return;
-    int tail = count - 1;
-    FastTemplateFields *jcc = &fields[tail];
+/* The caller has checked the legacy opcode list. The remaining exclusions
+ * are forms that can call a helper or stop the scan at an SMC store. */
+static bool ft_user_float_gap(const FastTemplateFields *f, TranslationBlock *tb)
+{
+    switch (f->kind) {
+    case FT_MOV_SEG_RM:
+    case FT_PUSH_SEG16: case FT_PUSH_SEG64:
+        return false;
+    case FT_MOV_RM8_R8: case FT_MOV_RM16_R16:
+    case FT_MOV_RM32_R32: case FT_MOV_RM64_R64:
+    case FT_MOV_RM8_IMM8: case FT_MOV_RM32_IMM32: case FT_MOV_RM64_IMM32:
+        if (f->modrm_mod == 3) {
+            return true;
+        }
+        /* fall through */
+    case FT_MOV_MOFFS_ACC:
+#if defined(QUICKTRANS_LATU) && defined(CONFIG_LATX_SMC_OPT)
+        return !tb_use_smc_opt(tb);
+#else
+        return true;
+#endif
+    case FT_MOV_R8_RM8: case FT_MOV_R16_RM16:
+    case FT_MOV_R32_RM32: case FT_MOV_R64_RM64:
+    case FT_MOV_R8_IMM8: case FT_MOV_R16_IMM16:
+    case FT_MOV_R32_IMM32: case FT_MOV_R64_IMM64:
+    case FT_MOV_ACC_MOFFS:
+        return true;
+    default:
+        if (f->id == dt_X86_INS_MOV) {
+            return false;
+        }
+        /* MOVSD also names the string copy; MMX unpack may switch x87 state. */
+        if (f->id == dt_X86_INS_MOVSD) {
+            return f->kind == FT_MOVSD_XMM_M64 || f->kind == FT_MOVSD_M64_XMM;
+        }
+        if (f->id == dt_X86_INS_PUNPCKLWD) {
+            return f->kind == FT_PUNPCK_XMM_XMMM && f->prefix2 == dt_X86_PREFIX_OPSIZE;
+        }
+        return true;
+    }
+}
+#endif
+
+static void ft_analyze_float_jcc(FastTemplateFields *fields,
+                                 const FastTemplateRuntimeInfo **meta,
+                                 int count, TranslationBlock *tb)
+{
+    FastTemplateFields *jcc = &fields[count - 1];
     FastDirectBranchKind kind;
-    if (jcc->kind != FT_JCC_REL || !ft_float_jcc_kind(jcc->id, &kind))
+    int head = count - 2;
+    uint64_t bit;
+#ifdef CONFIG_SOFTMMU
+    bool save_fcc = false;
+#endif
+
+    if (head < 0 || jcc->kind != FT_JCC_REL ||
+        !ft_float_jcc_kind(jcc->id, &kind)) {
         return;
-    if (!ft_lats_pattern_gap(&fields[tail - 1])) return;
-    int first = 0;
-    for (int head = tail - 2; head >= first; --head) {
-        FastTemplateFields *cmp = &fields[head];
-        bool is_double, qnan;
-        int id;
-        uint64_t bit;
-        if (cmp->kind != FT_SIMD_SCALAR_CMP_XMM_XMMM &&
-            !ft_lats_pattern_gap(cmp)) break;
-        if (cmp->kind != FT_SIMD_SCALAR_CMP_XMM_XMMM ||
-            !ft_simd_scalar_cmp_opcode_info(cmp->prefix0, cmp->prefix2,
-                                             cmp->opcode1, &is_double,
-                                             &qnan, &id))
-            continue;
-        switch (id) {
-        case dt_X86_INS_COMISD: bit = FT_INSTPTN_COMISD_XX_JCC; break;
-        case dt_X86_INS_COMISS: bit = FT_INSTPTN_COMISS_XX_JCC; break;
-        case dt_X86_INS_UCOMISD: bit = FT_INSTPTN_UCOMISD_XX_JCC; break;
-        case dt_X86_INS_UCOMISS: bit = FT_INSTPTN_UCOMISS_XX_JCC; break;
-        default: continue;
+    }
+    while (fields[head].kind != FT_SIMD_SCALAR_CMP_XMM_XMMM) {
+        if (!ft_lats_pattern_gap(&fields[head])) {
+            return;
         }
-        if (!ft_instptn_enabled(bit))
-            break;
-        (void)is_double;
-        (void)qnan;
-        bool safe = true;
-        for (int gap = head + 1; gap < tail; ++gap) {
-            FastTemplateEflagMasks masks = ft_template_eflag_masks(&fields[gap], meta[gap]);
-            if (masks.use || masks.def || (meta[gap] && meta[gap]->terminal_exit) ||
-                !ft_float_gap_preserves_fcc(&fields[gap])) {
-                safe = false;
-                break;
-            }
+#ifdef CONFIG_SOFTMMU
+        FastTemplateEflagMasks masks = ft_template_eflag_masks(&fields[head], meta[head]);
+        save_fcc |= masks.use || masks.def || (meta[head] && meta[head]->terminal_exit) ||
+                    !ft_float_gap_preserves_fcc(&fields[head]);
+#else
+        /* Only carry FCC over a host sequence known to leave it intact. */
+        if (!ft_user_float_gap(&fields[head], tb)) {
+            return;
         }
-        if (!safe) {
-            /* A SIMD instruction in the interval may need the same FCC. */
-            cmp->pattern_inputs = FT_PATTERN_SAVE_FCC;
-            jcc->pattern_inputs = FT_PATTERN_FCC;
+#endif
+        if (--head < 0) {
+            return;
         }
-        /*
-         * The comparison still runs here, including its exception check.
-         * The integer instructions in the gap preserve the floating-point
-         * condition registers. A restarted Jcc can also use guest EFLAGS.
-         */
-        cmp->direct_float_xx = true;
-        cmp->direct_branch_kind = kind;
-        jcc->direct_float_xx = true;
-        jcc->direct_branch_kind = kind;
+    }
+    FastTemplateFields *cmp = &fields[head];
+    bool gap = head != count - 2;
+    switch (cmp->id) {
+    case dt_X86_INS_COMISD:
+        bit = gap ? FT_INSTPTN_COMISD_XX_JCC : FT_INSTPTN_COMISD_JCC;
         break;
+    case dt_X86_INS_COMISS:
+        bit = gap ? FT_INSTPTN_COMISS_XX_JCC : FT_INSTPTN_COMISS_JCC;
+        break;
+    case dt_X86_INS_UCOMISD:
+        bit = gap ? FT_INSTPTN_UCOMISD_XX_JCC : FT_INSTPTN_UCOMISD_JCC;
+        break;
+    case dt_X86_INS_UCOMISS:
+        bit = gap ? FT_INSTPTN_UCOMISS_XX_JCC : FT_INSTPTN_UCOMISS_JCC;
+        break;
+    default:
+        return;
+    }
+    if (!ft_instptn_enabled(bit)) {
+        return;
+    }
+#ifdef CONFIG_SOFTMMU
+    if (save_fcc) {
+        cmp->pattern_inputs = FT_PATTERN_SAVE_FCC;
+        jcc->pattern_inputs = FT_PATTERN_FCC;
     }
 #endif
+    /* Write EFLAGS at the original comparison. A restarted load and branch
+     * then see the same flags even when they start a new translated block. */
+    cmp->direct_float_xx = true;
+    jcc->direct_float_xx = true;
+    cmp->direct_branch_kind = jcc->direct_branch_kind = kind;
 }
 
 static void ft_analyze_div_patterns(FastTemplateFields *fields, int count)
@@ -3003,6 +3169,13 @@ static void ft_analyze_div_patterns(FastTemplateFields *fields, int count)
         }
         /* LATS rejects XOR/DIV: its EDX check examines the XOR destination. */
         if (kind && ft_instptn_enabled(bit)) {
+#ifdef QUICKTRANS_LATU
+            /* LATU combines only register divisors. A memory divisor may
+             * fault after CDQ/CQO has already updated the guest register. */
+            if (tail->modrm_mod != 3) {
+                continue;
+            }
+#endif
             int base;
             if (tail->modrm_mod == 3 ? tail->modrm_rm_index == rdx_index :
                 ((ft_base_from_modrm_sib_with_index(tail, &base) && base == rdx_index) ||
@@ -3074,6 +3247,7 @@ static bool ft_direct_gap_is_safe(
     const FastTemplateFields *fields, const FastTemplateRuntimeInfo *meta,
     int lhs, int rhs);
 
+#ifdef CONFIG_SOFTMMU
 /* Legacy condition chains contain only consecutive SETcc/CMOVcc.
  * Require each intervening consumer to use the same comparison and leave
  * its operands intact. Memory consumers remain excluded for faults.
@@ -3099,102 +3273,164 @@ static bool ft_xxcc_gap_is_safe(const FastTemplateFields *fields,
     return dst != lhs && (rhs < 0 || dst != rhs);
 }
 
-#ifndef CONFIG_SOFTMMU
-static void ft_analyze_direct_xxcc(
-    FastTemplateFields *fields, const FastTemplateRuntimeInfo **meta,
-    int count)
+#else
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(QUICKTRANS_LATU_I386)
+/* A memory consumer can fault and is entered at a fresh TB on restart. */
+static __attribute__((noinline)) void ft_mark_setl_store(
+    FastTemplateFields *consumer, const FastTemplateFields *cmp)
+{
+    if (consumer->kind != FT_SETCC_RM8 || consumer->opcode1 != 0x9c ||
+        cmp->alu_op != FT_ALU_CMP || cmp->alu_width != 32 ||
+        cmp->alu_form != FT_ALU_FORM_RM_IMM || cmp->modrm_mod != 3 ||
+        cmp->imm != 0 || !ft_instptn_enabled(FT_INSTPTN_CMP_XXCC_CON)) {
+        return;
+    }
+    consumer->direct_cmp_lhs_gpr = cmp->modrm_rm_index;
+    consumer->direct_cmp_width = 32;
+    consumer->direct_branch_kind = FT_DIRECT_BRANCH_BIT_SET;
+    consumer->direct_bit_index_imm = 31;
+    consumer->pattern_inputs = FT_PATTERN_FLAGS;
+}
+#endif
+
+static void ft_analyze_direct_xxcc(FastTemplateFields *fields, int count)
 {
     for (int tail = 1; tail < count; ++tail) {
         FastDirectBranchKind kind;
-        int first;
+        FastTemplateFields *alu = &fields[tail - 1];
 
         /* A faulting consumer can resume in a new TB without its producer.
          * Keep the architectural flags for memory SETcc/CMOVcc operands. */
-        if (!ft_is_xxcc_consumer(&fields[tail]) ||
-            fields[tail].modrm_mod != 3 ||
-            !ft_direct_xxcc_kind(&fields[tail], &kind)) {
+        if (!ft_is_xxcc_consumer(&fields[tail])) {
             continue;
         }
-        first = tail > 4 ? tail - 4 : 0;
-        for (int head = tail - 1; head >= first; --head) {
-            FastTemplateFields *alu = &fields[head];
-            int tail_id = fields[tail].id;
-            int unused_cond;
-
-            if (fields[tail].kind == FT_SETCC_RM8 &&
-                !ft_setcc_opcode_info(fields[tail].opcode1,
-                                      &unused_cond, &tail_id)) {
-                continue;
-            }
-            uint64_t option_bit;
-            int lhs = -1;
-            int rhs = -1;
-            bool safe = true;
-
-            if (alu->alu_op == FT_ALU_CMP) {
-                option_bit = FT_INSTPTN_CMP_XXCC_CON;
-                if (!ft_direct_alu_reg_operands(alu, &lhs, &rhs)) {
-                    continue;
-                }
-                switch (tail_id) {
-                case dt_X86_INS_SETE: case dt_X86_INS_SETNE:
-                case dt_X86_INS_SETL: case dt_X86_INS_SETGE:
-                case dt_X86_INS_SETB: case dt_X86_INS_SETAE:
-                case dt_X86_INS_SETLE: case dt_X86_INS_SETG:
-                case dt_X86_INS_SETBE: case dt_X86_INS_SETA:
-                case dt_X86_INS_CMOVE: case dt_X86_INS_CMOVNE:
-                case dt_X86_INS_CMOVL: case dt_X86_INS_CMOVGE:
-                case dt_X86_INS_CMOVB: case dt_X86_INS_CMOVAE:
-                case dt_X86_INS_CMOVLE: case dt_X86_INS_CMOVG:
-                case dt_X86_INS_CMOVBE: case dt_X86_INS_CMOVA:
-                    break;
-                default:
-                    continue;
-                }
-            } else if (alu->alu_op == FT_ALU_TEST) {
-                option_bit = FT_INSTPTN_TEST_XXCC_CON;
-                if (!ft_direct_alu_reg_operands(alu, &lhs, &rhs) ||
-                    lhs != rhs) {
-                    continue;
-                }
-                rhs = -1;
-                switch (tail_id) {
-                case dt_X86_INS_SETE: case dt_X86_INS_SETNE:
-                case dt_X86_INS_SETS: case dt_X86_INS_SETNS:
-                case dt_X86_INS_SETLE: case dt_X86_INS_SETG:
-                case dt_X86_INS_SETO: case dt_X86_INS_SETNO:
-                case dt_X86_INS_SETB: case dt_X86_INS_SETAE:
-                case dt_X86_INS_SETBE: case dt_X86_INS_SETA:
-                case dt_X86_INS_CMOVE: case dt_X86_INS_CMOVNE:
-                case dt_X86_INS_CMOVS: case dt_X86_INS_CMOVNS:
-                case dt_X86_INS_CMOVLE: case dt_X86_INS_CMOVG:
-                case dt_X86_INS_CMOVO: case dt_X86_INS_CMOVNO:
-                case dt_X86_INS_CMOVB: case dt_X86_INS_CMOVAE:
-                case dt_X86_INS_CMOVBE: case dt_X86_INS_CMOVA:
-                    break;
-                default:
-                    continue;
-                }
-            } else {
-                continue;
-            }
-            if (!ft_instptn_enabled(option_bit)) {
-                break;
-            }
-            for (int gap = head + 1; gap < tail; ++gap) {
-                if (!ft_xxcc_gap_is_safe(&fields[gap], lhs, rhs)) {
-                    safe = false;
-                    break;
-                }
-            }
-            if (safe) {
-                fields[tail].direct_cmp_lhs_gpr = lhs;
-                fields[tail].direct_cmp_rhs_gpr = rhs;
-                fields[tail].direct_cmp_width = alu->alu_width;
-                fields[tail].direct_branch_kind = kind;
-                break;
-            }
+        if (fields[tail].modrm_mod != 3) {
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(QUICKTRANS_LATU_I386)
+            ft_mark_setl_store(&fields[tail], alu);
+#endif
+            continue;
         }
+        if (!ft_direct_xxcc_kind(&fields[tail], &kind)) {
+            continue;
+        }
+        int tail_id = fields[tail].id;
+        int unused_cond;
+
+        if (fields[tail].kind == FT_SETCC_RM8 &&
+            !ft_setcc_opcode_info(fields[tail].opcode1,
+                                  &unused_cond, &tail_id)) {
+            continue;
+        }
+        uint64_t option_bit;
+        int lhs = -1;
+        int rhs = -1;
+
+#ifdef QUICKTRANS_LATU
+        if (alu->id == dt_X86_INS_NEG && alu->modrm_mod == 3 &&
+            (tail_id == dt_X86_INS_CMOVS || tail_id == dt_X86_INS_CMOVNS) &&
+            ft_instptn_enabled(FT_INSTPTN_NEG_CMOVCC)) {
+            int width;
+            lhs = alu->modrm_rm_index;
+            switch (alu->kind) {
+            case FT_NEG_RM8:
+                width = 8;
+                if (ft_modrm_rm_is_high8(alu)) {
+                    lhs = ft_modrm_rm_high8_base_index(alu);
+                    width = 16; /* AH..BH have their sign at bit 15. */
+                }
+                break;
+            case FT_NEG_RM16: width = 16; break;
+            case FT_NEG_RM32: width = 32; break;
+            case FT_NEG_RM64: width = 64; break;
+            default: continue;
+            }
+            fields[tail].direct_cmp_lhs_gpr = lhs;
+            fields[tail].direct_cmp_width = width;
+            fields[tail].direct_branch_kind = tail_id == dt_X86_INS_CMOVS ?
+                FT_DIRECT_BRANCH_BIT_SET : FT_DIRECT_BRANCH_BIT_CLEAR;
+            fields[tail].direct_bit_index_imm = width - 1;
+            continue;
+        }
+#endif
+        if (alu->alu_op == FT_ALU_CMP) {
+            option_bit = FT_INSTPTN_CMP_XXCC_CON;
+            if (!ft_direct_alu_reg_operands(alu, &lhs, &rhs)) {
+#ifdef QUICKTRANS_LATU
+                if (alu->alu_width == 8 && alu->modrm_mod == 3 &&
+                    (alu->alu_form == FT_ALU_FORM_RM_R ||
+                     alu->alu_form == FT_ALU_FORM_R_RM) &&
+                    ft_modrm_reg_is_high8(alu) && alu->modrm_reg == alu->modrm_rm &&
+                    fields[tail].kind == FT_SETCC_RM8 &&
+                    (tail_id == dt_X86_INS_SETE || tail_id == dt_X86_INS_SETNE) &&
+                    ft_instptn_enabled(option_bit)) {
+                    fields[tail].pattern_inputs = FT_PATTERN_CONSTANT;
+                    fields[tail].direct_branch_kind = tail_id == dt_X86_INS_SETE ?
+                        FT_DIRECT_BRANCH_ALWAYS : FT_DIRECT_BRANCH_NEVER;
+                }
+#endif
+                continue;
+            }
+            switch (tail_id) {
+            case dt_X86_INS_SETE: case dt_X86_INS_SETNE:
+            case dt_X86_INS_SETL: case dt_X86_INS_SETGE:
+            case dt_X86_INS_SETB: case dt_X86_INS_SETAE:
+            case dt_X86_INS_SETLE: case dt_X86_INS_SETG:
+            case dt_X86_INS_SETBE: case dt_X86_INS_SETA:
+            case dt_X86_INS_CMOVE: case dt_X86_INS_CMOVNE:
+            case dt_X86_INS_CMOVL: case dt_X86_INS_CMOVGE:
+            case dt_X86_INS_CMOVB: case dt_X86_INS_CMOVAE:
+            case dt_X86_INS_CMOVLE: case dt_X86_INS_CMOVG:
+            case dt_X86_INS_CMOVBE: case dt_X86_INS_CMOVA:
+                break;
+            default:
+                continue;
+            }
+        } else if (alu->alu_op == FT_ALU_TEST) {
+            option_bit = FT_INSTPTN_TEST_XXCC_CON;
+            if (!ft_direct_alu_reg_operands(alu, &lhs, &rhs) ||
+                lhs != rhs) {
+#ifdef QUICKTRANS_LATU
+                if (alu->imm == 0 && fields[tail].kind == FT_SETCC_RM8 &&
+                    (tail_id == dt_X86_INS_SETE || tail_id == dt_X86_INS_SETNE) &&
+                    (alu->alu_form == FT_ALU_FORM_ACC_IMM ||
+                     (alu->alu_form == FT_ALU_FORM_RM_IMM && alu->modrm_mod == 3)) &&
+                    ft_instptn_enabled(option_bit)) {
+                    /* TEST still reads the source and produces the flags. */
+                    fields[tail].pattern_inputs = FT_PATTERN_CONSTANT;
+                    fields[tail].direct_branch_kind = tail_id == dt_X86_INS_SETE ?
+                        FT_DIRECT_BRANCH_ALWAYS : FT_DIRECT_BRANCH_NEVER;
+                }
+#endif
+                continue;
+            }
+            rhs = -1;
+            switch (tail_id) {
+            case dt_X86_INS_SETE: case dt_X86_INS_SETNE:
+            case dt_X86_INS_SETS: case dt_X86_INS_SETNS:
+            case dt_X86_INS_SETLE: case dt_X86_INS_SETG:
+            case dt_X86_INS_SETO: case dt_X86_INS_SETNO:
+            case dt_X86_INS_SETB: case dt_X86_INS_SETAE:
+            case dt_X86_INS_SETBE: case dt_X86_INS_SETA:
+            case dt_X86_INS_CMOVE: case dt_X86_INS_CMOVNE:
+            case dt_X86_INS_CMOVS: case dt_X86_INS_CMOVNS:
+            case dt_X86_INS_CMOVLE: case dt_X86_INS_CMOVG:
+            case dt_X86_INS_CMOVO: case dt_X86_INS_CMOVNO:
+            case dt_X86_INS_CMOVB: case dt_X86_INS_CMOVAE:
+            case dt_X86_INS_CMOVBE: case dt_X86_INS_CMOVA:
+                break;
+            default:
+                continue;
+            }
+        } else {
+            continue;
+        }
+        if (!ft_instptn_enabled(option_bit)) {
+            continue;
+        }
+        fields[tail].direct_cmp_lhs_gpr = lhs;
+        fields[tail].direct_cmp_rhs_gpr = rhs;
+        fields[tail].direct_cmp_width = alu->alu_width;
+        fields[tail].direct_branch_kind = kind;
     }
 }
 
@@ -3386,6 +3622,24 @@ static void ft_analyze_direct_jcc_pair(FastTemplateFields *alu,
         kind = jcc->id == dt_X86_INS_JB ? FT_DIRECT_BRANCH_BIT_SET :
                                           FT_DIRECT_BRANCH_BIT_CLEAR;
         option_bit = FT_INSTPTN_BT_JCC;
+#ifdef QUICKTRANS_LATU
+    } else if (alu->alu_op == FT_ALU_TEST &&
+               ft_direct_alu_reg_operands(alu, &lhs, &rhs) && lhs == rhs) {
+        /* TEST r,r sets SF/ZF from r and always clears CF and OF. */
+        switch (jcc->id) {
+        case dt_X86_INS_JBE: case dt_X86_INS_JE: kind = FT_DIRECT_BRANCH_EQ; break;
+        case dt_X86_INS_JA: case dt_X86_INS_JNE: kind = FT_DIRECT_BRANCH_NE; break;
+        case dt_X86_INS_JS:  kind = FT_DIRECT_BRANCH_LT; break;
+        case dt_X86_INS_JNS: kind = FT_DIRECT_BRANCH_GE; break;
+        case dt_X86_INS_JLE: kind = FT_DIRECT_BRANCH_LE; break;
+        case dt_X86_INS_JG:  kind = FT_DIRECT_BRANCH_GT; break;
+        case dt_X86_INS_JB: case dt_X86_INS_JO: kind = FT_DIRECT_BRANCH_NEVER; break;
+        case dt_X86_INS_JAE: case dt_X86_INS_JNO: kind = FT_DIRECT_BRANCH_ALWAYS; break;
+        default: return;
+        }
+        rhs = -1;
+        option_bit = FT_INSTPTN_TEST_JCC;
+#endif
     } else if (!ft_direct_jcc_kind(jcc->id, &kind)) {
         return;
     } else if (alu->alu_op == FT_ALU_CMP && ft_direct_alu_reg_operands(alu, &lhs, &rhs)) {
@@ -4176,7 +4430,7 @@ bool latx_fast_decode_tb_for_tu_explore(CPUArchState *env,
 
     tu_meta->icount = icount;
     tu_meta->eflag_in = ft_analyze_tb_flags(fields_buf, meta_buf, icount,
-                                           analysis_candidates, false, false);
+                                           analysis_candidates, false, false, tb);
     tu_meta->eflag_out = FT_EFLAGS_ALL;
     for (int i = 0; i < icount; ++i) {
         tu_meta->insns[i].fields = fields_buf[i];

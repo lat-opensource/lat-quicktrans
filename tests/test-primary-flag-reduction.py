@@ -73,7 +73,7 @@ def main() -> int:
                   file=sys.stderr)
             return 1
     if not re.search(
-        r"if \(count > 1 && fields\[count - 1\]\.kind == FT_JCC_REL\)\s*\{\s*"
+        r"if \(count > 1 && fields\[count - 1\]\.kind == FT_JCC_REL &&\s*!fields\[count - 1\]\.direct_float_xx\)\s*\{\s*"
         r"ft_analyze_direct_jcc_pair\(&fields\[count - 2\],\s*"
         r"&fields\[count - 1\],\s*false\);",
         source,

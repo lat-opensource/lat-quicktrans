@@ -52,7 +52,7 @@ for token in ('ft_analyze_direct_xxcc', 'FT_INSTPTN_CMP_XXCC_CON',
     if token not in s:
         print(f'missing direct SETcc/CMOVcc analysis: {token}', file=sys.stderr)
         sys.exit(1)
-for token in ('ft_analyze_float_xx_jcc', 'FT_INSTPTN_COMISD_XX_JCC',
+for token in ('ft_analyze_float_jcc', 'FT_INSTPTN_COMISD_XX_JCC',
               'FT_INSTPTN_COMISS_XX_JCC', 'FT_INSTPTN_UCOMISD_XX_JCC',
               'FT_INSTPTN_UCOMISS_XX_JCC', 'direct_float_xx << 10'):
     if token not in s:

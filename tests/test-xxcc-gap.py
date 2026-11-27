@@ -20,7 +20,8 @@ def function(name):
 
 analysis = source[source.rindex('static void ft_analyze_direct_xxcc('):]
 analysis = analysis[:analysis.index('static bool ft_gap_writes_gpr(')]
-assert 'ft_xxcc_gap_is_safe(&fields[gap], lhs, rhs)' in analysis
+assert 'FastTemplateFields *alu = &fields[tail - 1]' in analysis
+assert 'for (int head' not in analysis
 assert 'ft_direct_gap_is_safe(' not in analysis
 code = r'''
 #include <assert.h>
