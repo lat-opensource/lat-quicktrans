@@ -53,7 +53,7 @@ static int ft_rsp_merge_adjustment(const FastTemplateFields *f)
 static int ft_rsp_merge_frame_step(const FastTemplateFields *f)
 {
     if (f->kind == FT_LEAVE && f->alu_width != 32) {
-        return f->prefix2 == dt_X86_PREFIX_OPSIZE ? 2 : 8;
+        return f->alu_width == 16 ? 2 : 8;
     }
     if (f->kind == FT_ENTER || f->kind == FT_ENTER16 ||
         f->kind == FT_ENTER_ZERO_LEVEL1) {
@@ -72,7 +72,10 @@ static int ft_rsp_merge_step(const FastTemplateFields *f)
         return ft_rsp_merge_frame_step(f);
     case FT_PUSH_RM16: case FT_POP_RM16:
     case FT_PUSH_RM64: case FT_POP_RM64:
-        if (!ft_rsp_merge_memory(f)) {
+        /* Like short POP, a register destination of SP/RSP overwrites
+         * the stack pointer instead of advancing an existing stack run. */
+        if (f->alu_width == 32 ||
+            (f->modrm_mod == 3 && ft_modrm_rm_index(f) == rsp_index)) {
             return 0;
         }
         switch (f->kind) {
@@ -568,7 +571,8 @@ static bool ft_rsp_merge_transparent(const FastTemplateFields *f, int pending,
 /* Complex address formation and live flags read the architectural RSP.
  * Commit before that read, as the old IR2 pass does; the trailing stack
  * adjustment may still start a new run after all faults in this instruction. */
-static bool ft_rsp_merge_requires_committed(const FastTemplateFields *f)
+static bool ft_rsp_merge_requires_committed(const FastTemplateFields *f,
+                                            bool memory)
 {
     int base;
     if (ft_rsp_merge_frame_step(f) ||
@@ -578,7 +582,7 @@ static bool ft_rsp_merge_requires_committed(const FastTemplateFields *f)
     if ((f->kind == FT_INC_RM64 || f->kind == FT_DEC_RM64) && !f->skip_flags) {
         return true;
     }
-    return ft_rsp_merge_memory(f) && (f->addr32 || f->segment >= 0) &&
+    return memory && (f->addr32 || f->segment >= 0) &&
            ft_base_from_modrm_sib_with_index(f, &base) && base == rsp_index;
 }
 
@@ -590,17 +594,20 @@ static bool ft_rsp_merge_can_continue(const FastTemplateFields *f, int pending,
     *overwrite = false;
     if (step) {
         int base;
-        if (pending && ft_rsp_merge_requires_committed(f)) {
+        bool memory = ft_rsp_merge_memory(f);
+
+        if (pending && ft_rsp_merge_requires_committed(f, memory)) {
             return false;
         }
-        if (ft_rsp_merge_memory(f) &&
-            ft_base_from_modrm_sib_with_index(f, &base) && base == rsp_index &&
-            ((int64_t)f->disp + pending < INT32_MIN ||
-             (int64_t)f->disp + pending > INT32_MAX)) {
-            return false;
+        if (memory && ft_base_from_modrm_sib_with_index(f, &base) &&
+            base == rsp_index) {
+            int64_t disp = (int64_t)f->disp + pending;
+
+            if (disp < INT32_MIN || disp > INT32_MAX) {
+                return false;
+            }
+            *adjust = true;
         }
-        *adjust = ft_rsp_merge_memory(f) &&
-                  ft_base_from_modrm_sib_with_index(f, &base) && base == rsp_index;
         return ft_fits_simm12(pending + step);
     }
     return ft_rsp_merge_transparent(f, pending, top_active, adjust, overwrite);
@@ -617,12 +624,40 @@ static int ft_rsp_merge_emit_register(const FastTemplateFields *f,
         return 0;
     }
     switch (f->kind) {
+    case FT_PUSH_RM16:
+    case FT_PUSH_RM64:
+        if (f->modrm_mod != 3) {
+            return 0;
+        }
+        if (step == -2) {
+            FT_LA_ST_H_EMIT(&out, ft_gpr(ft_modrm_rm_index(f)),
+                            ft_gpr(rsp_index), before + step);
+        } else {
+            FT_LA_ST_D_EMIT(&out, ft_gpr(ft_modrm_rm_index(f)),
+                            ft_gpr(rsp_index), before + step);
+        }
+        break;
     case FT_PUSH_R64:
         FT_LA_ST_D_EMIT(&out, ft_gpr(f->reg), ft_gpr(rsp_index), before + step);
         break;
     case FT_PUSH_R16:
         FT_LA_ST_H_EMIT(&out, ft_gpr(f->reg), ft_gpr(rsp_index), before + step);
         break;
+    case FT_POP_RM16:
+    case FT_POP_RM64: {
+        if (f->modrm_mod != 3) {
+            return 0;
+        }
+        int dst = ft_gpr(ft_modrm_rm_index(f));
+
+        if (step == 2) {
+            FT_LA_LD_H_EMIT(&out, la_t0, ft_gpr(rsp_index), before);
+            FT_LA_BSTRINS_D_EMIT(&out, dst, la_t0, 15, 0);
+        } else {
+            FT_LA_LD_D_EMIT(&out, dst, ft_gpr(rsp_index), before);
+        }
+        break;
+    }
     case FT_POP_R64:
         FT_LA_LD_D_EMIT(&out, ft_gpr(f->reg), ft_gpr(rsp_index), before);
         break;
@@ -731,7 +766,12 @@ static int ft_rsp_merge_apply(const FastTemplateFields *f, uint32_t *code,
                          ft_gpr(rsp_index), 0);
     }
     if (code[mem_index] != expected) {
-        return -1;
+        /* A word POP can form its indexed destination after reading the stack. */
+        if (f->kind != FT_POP_RM16 || !memory || mem_index != 1 ||
+            code[0] != expected) {
+            return -1;
+        }
+        mem_index = 0;
     }
     code[mem_index] = (expected & ~(0xfffu << 10)) |
         (((unsigned)(before + (step < 0 ? step : 0)) & 0xfffu) << 10);
@@ -741,5 +781,31 @@ static int ft_rsp_merge_apply(const FastTemplateFields *f, uint32_t *code,
     out = code + words - 1;
     FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index), ft_gpr(rsp_index), after);
     return words;
+}
+
+/* Keep a store of the final RSP from depending on its address setup.
+ * Move only non-faulting construction of a private scratch register. */
+static void ft_rsp_merge_schedule_store(int index, uint32_t *insn, int start)
+{
+    const int rsp = ft_gpr(rsp_index);
+    int before = (int)(int64_t)tcg_ctx->gen_insn_data[index - 1][1];
+    if (before >= 0 || tcg_ctx->gen_insn_end_off[index - 1] != start) {
+        return;
+    }
+    int delta = before - 8;
+    if (!ft_fits_simm12(delta) ||
+        insn[-1] != FT_LA_ADDI_D(rsp, rsp, delta) ||
+        (insn[0] & 0xfe00001fu) != FT_LA_LU12I_W(la_t0, 0) ||
+        (insn[1] & 0xffc003ffu) != FT_LA_ORI(la_t0, la_t0, 0) ||
+        insn[2] != FT_LA_ST_D(rsp, la_t0, 0)) {
+        return;
+    }
+    uint32_t commit = insn[-1];
+    insn[-1] = insn[0];
+    insn[0] = insn[1];
+    insn[1] = commit;
+    /* The address setup and commit still belong to PUSH. A fault at the
+     * following store restores its own guest PC with the committed RSP. */
+    ft_set_insn_end_off(index - 1, start + 2 * sizeof(*insn));
 }
 #endif

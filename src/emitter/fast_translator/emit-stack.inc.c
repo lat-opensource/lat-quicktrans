@@ -65,12 +65,18 @@ static bool ft_emit_latu_pop_addr(uint32_t **out,
         FastTemplateFields unsegmented = *fields;
         int tmp = ft_addr_scratch0();
         int seg = ft_addr_scratch1();
+        bool fold_slot = fields->addr32 &&
+                         (ft_sib_has_index(fields) || fields->segment >= 0);
         unsegmented.segment = -1;
+        if (fold_slot) {
+            /* Wrap the destination of POP after adding the stack slot. */
+            unsegmented.disp = (uint32_t)fields->disp + bytes;
+        }
         if (!ft_emit_rip_or_mem_addr(out, &unsegmented, pc, addr)) {
             return false;
         }
         /* Address-size wrapping precedes adding the segment base. */
-        if (fields->addr32) {
+        if (fields->addr32 && !fold_slot) {
             FT_LA_ADDI_D_EMIT(out, tmp, *addr, bytes);
             FT_LA_BSTRPICK_D_EMIT(out, tmp, tmp, 31, 0);
             *addr = tmp;
@@ -78,14 +84,26 @@ static bool ft_emit_latu_pop_addr(uint32_t **out,
         if (fields->segment >= 0) {
             ft_emit_load_env(out, seg,
                              offsetof(CPUX86State, segs[fields->segment].base),
-                             FT_LA_OPCODE_LD_D);
-            FT_LA_ADD_D_EMIT(out, tmp, *addr, seg);
+                             FT_LA_LD_TARGET);
+            ft_emit_segment_sum(out, tmp, *addr, seg);
             *addr = tmp;
         }
         *offset = 0;
         return true;
     }
+#if defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+    if (ft_rip_relative_mem(fields)) {
+        target_ulong target = pc + fields->size + fields->disp;
+
+        /* Keep the signed low displacement in the final store. */
+        *addr = ft_addr_scratch0();
+        *offset = ft_simm12_field(target);
+        return ft_emit_guest_addr(out, *addr, target - *offset);
+    }
+    if (!ft_emit_mem_addr(out, fields, addr)) {
+#else
     if (!ft_emit_rip_or_mem_addr(out, fields, pc, addr)) {
+#endif
         return false;
     }
     *offset = ft_mem_access_offset(fields, *addr) + (uses_sp ? bytes : 0);
@@ -104,9 +122,33 @@ static void ft_emit_latu_pop_sp(uint32_t **out)
 }
 #endif
 
+/* ENTER and segment pushes use the target's default stack operand size.
+ * The 16-bit operand override has its own forms on both targets. */
+#ifdef QUICKTRANS_LATU_I386
+#define FT_STACK_SLOT_BYTES 4
+#define FT_STACK_SLOT_STORE FT_LA_ST_W_EMIT
+#define FT_STACK_SLOT_LOAD FT_LA_LD_WU_EMIT
+#else
+#define FT_STACK_SLOT_BYTES 8
+#define FT_STACK_SLOT_STORE FT_LA_ST_D_EMIT
+#define FT_STACK_SLOT_LOAD FT_LA_LD_D_EMIT
+#endif
+
 static int ft_emit_push_pop_template(const FastTemplateFields *fields, TranslationBlock *tb, target_ulong pc, uint32_t *code)
 {
     uint32_t *out = code;
+
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    if (fields->kind == FT_LEAVE && fields->alu_width == 32) {
+        int sp = ft_gpr(rsp_index), bp = ft_gpr(rbp_index);
+
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t0, bp, 31, 0);
+        FT_LA_LD_WU_EMIT(&out, bp, la_t0, 0);
+        FT_LA_ADDI_D_EMIT(&out, sp, la_t0, 4);
+        FT_LA_BSTRPICK_D_EMIT(&out, sp, sp, 31, 0);
+        return out - code;
+    }
+#endif
 
     switch (fields->kind) {
     case FT_PUSHA:
@@ -256,6 +298,22 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
         int src;
         int width = fields->alu_width;
 
+#ifdef QUICKTRANS_LATU_I386
+        int base;
+        if (fields->modrm_reg == 6 && width == 32 && fields->modrm_mod != 3 &&
+            fields->disp == -8 && fields->addr32 && !fields->addr16 &&
+            fields->segment < 0 && tb &&
+            (tb->flags & (HF_CS32_MASK | HF_SS32_MASK | HF_ADDSEG_MASK)) ==
+            (HF_CS32_MASK | HF_SS32_MASK) &&
+            ft_base_from_modrm_sib(fields, &base) && base == rsp_index) {
+            /* Shift the independent constant -4 by one, add ESP, and
+             * zero-extend the low 32 bits before touching memory. */
+            FT_LA_ADDI_D_EMIT(&out, la_t1, la_zero, -4);
+            FT_LA_ALSL_WU_EMIT(&out, la_t0, la_t1, ft_gpr(rsp_index), 0);
+            FT_LA_LD_W_EMIT(&out, la_t0, la_t0, 0);
+            src = la_t0;
+        } else
+#endif
         if (fields->modrm_reg != 6 ||
             !(width == 32 ? ft_emit_load_rm32(&out, fields, pc, &src) :
                            ft_emit_load_rm64(&out, fields, pc, &src))) {
@@ -285,8 +343,12 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
             int dst = ft_modrm_rm_index(fields);
 
 #ifdef QUICKTRANS_LATU
-            if (dst == rsp_index && width != 32) {
-                FT_LA_LD_D_EMIT(&out, ft_gpr(rsp_index), ft_gpr(rsp_index), 0);
+            if (dst == rsp_index) {
+                if (width == 32) {
+                    FT_LA_LD_WU_EMIT(&out, ft_gpr(dst), ft_gpr(dst), 0);
+                } else {
+                    FT_LA_LD_D_EMIT(&out, ft_gpr(dst), ft_gpr(dst), 0);
+                }
                 return out - code;
             }
 #endif
@@ -382,6 +444,33 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
             return (out - code);
         }
 
+#if defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && !defined(CONFIG_SOFTMMU)
+        if (fields->segment < 0 && !fields->addr32 && fields->modrm_rm == 4 &&
+            (ft_sib_scale(fields) || !fields->disp) &&
+            ft_fits_simm12(fields->disp) && ft_sib_has_index(fields) &&
+            tb && (tb->flags & HF_CS64_MASK)) {
+            int base, index = ft_sib_index_index(fields);
+            int scale = ft_sib_scale(fields);
+
+            if (index < GPR_NUM && ft_base_from_modrm_sib_with_index(fields, &base) &&
+                base != rsp_index) {
+                int addr = ft_addr_scratch0();
+
+                /* Issue the stack load before the independent address calculation. */
+                FT_LA_LD_H_EMIT(&out, la_t4, ft_gpr(rsp_index), 0);
+
+                if (scale) {
+                    FT_LA_ALSL_D_EMIT(&out, addr, ft_gpr(index), ft_gpr(base),
+                                      scale - 1);
+                } else {
+                    FT_LA_ADD_D_EMIT(&out, addr, ft_gpr(base), ft_gpr(index));
+                }
+                FT_LA_ST_H_EMIT(&out, la_t4, addr, fields->disp);
+                FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index), ft_gpr(rsp_index), 2);
+                return out - code;
+            }
+        }
+#endif
 #if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
         int pop_offset;
         if (!ft_emit_latu_pop_addr(&out, fields, pc, 2, &addr, &pop_offset)) {
@@ -420,9 +509,13 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
     case FT_PUSH_SEG64:
     case FT_PUSH_SEG16:
     {
-        int bytes = fields->kind == FT_PUSH_SEG16 ? 2 : 8;
+        int bytes = fields->kind == FT_PUSH_SEG16 ? 2 : FT_STACK_SLOT_BYTES;
 
+#ifdef QUICKTRANS_LATU_I386
+        if (fields->reg < es_index || fields->reg > gs_index) {
+#else
         if (fields->reg != fs_index && fields->reg != gs_index) {
+#endif
             return 0;
         }
         ft_emit_load_env(&out, la_t0,
@@ -431,7 +524,7 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
         if (bytes == 2) {
             FT_LA_ST_H_EMIT(&out, la_t0, ft_gpr(rsp_index), -bytes);
         } else {
-            FT_LA_ST_D_EMIT(&out, la_t0, ft_gpr(rsp_index), -bytes);
+            FT_STACK_SLOT_STORE(&out, la_t0, ft_gpr(rsp_index), -bytes);
         }
         FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
                           ft_gpr(rsp_index), -bytes);
@@ -440,12 +533,17 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
     case FT_POP_SEG64:
     case FT_POP_SEG16:
     {
-        int bytes = fields->kind == FT_POP_SEG16 ? 2 : 8;
+        int bytes = fields->kind == FT_POP_SEG16 ? 2 : FT_STACK_SLOT_BYTES;
 #ifndef QUICKTRANS_LATU
         bool static_context;
 #endif
 
+#ifdef QUICKTRANS_LATU_I386
+        if (fields->reg < es_index || fields->reg > gs_index ||
+            fields->reg == cs_index) {
+#else
         if (fields->reg != fs_index && fields->reg != gs_index) {
+#endif
             return 0;
         }
 #ifndef QUICKTRANS_LATU
@@ -482,16 +580,17 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
     }
     case FT_LEAVE:
         if (fields->alu_width == 32) {
-            int bp = ft_gpr(rbp_index), sp = ft_gpr(rsp_index);
-
-            FT_LA_BSTRPICK_D_EMIT(&out, la_t0, bp, 31, 0);
-            FT_LA_LD_WU_EMIT(&out, bp, la_t0, 0);
-            FT_LA_ADDI_D_EMIT(&out, sp, la_t0, 4);
-            FT_LA_BSTRPICK_D_EMIT(&out, sp, sp, 31, 0);
+            FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rsp_index),
+                                  ft_gpr(rbp_index), 31, 0);
+            FT_LA_LD_WU_EMIT(&out, ft_gpr(rbp_index), ft_gpr(rsp_index), 0);
+            FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
+                              ft_gpr(rsp_index), 4);
+            FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rsp_index),
+                                  ft_gpr(rsp_index), 31, 0);
             break;
         }
         /* A fault reading the saved frame pointer must leave RSP unchanged. */
-        if (fields->prefix2 == dt_X86_PREFIX_OPSIZE) {
+        if (fields->alu_width == 16) {
             FT_LA_LD_HU_EMIT(&out, la_t0, ft_gpr(rbp_index), 0);
             FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index), ft_gpr(rbp_index), 2);
             FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(rbp_index), la_t0, 15, 0);
@@ -507,14 +606,14 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
     {
         /* A fault restarts ENTER with the original frame and stack pointers. */
         bool word = fields->kind == FT_ENTER16;
-        int step = word ? 2 : 8;
+        int step = word ? 2 : FT_STACK_SLOT_BYTES;
         unsigned level = ((unsigned)fields->imm >> 16) & 31;
         int total = step * (level ? level + 1 : 1) + (fields->imm & 0xffff);
         int sp = ft_gpr(rsp_index), bp = ft_gpr(rbp_index);
         if (word) {
             FT_LA_ST_H_EMIT(&out, bp, sp, -step);
         } else {
-            FT_LA_ST_D_EMIT(&out, bp, sp, -step);
+            FT_STACK_SLOT_STORE(&out, bp, sp, -step);
         }
         FT_LA_ADDI_D_EMIT(&out, (!word && !level) ? bp : la_t1, sp, -step);
         for (unsigned i = 1; i < level; ++i) {
@@ -522,15 +621,15 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
                 FT_LA_LD_HU_EMIT(&out, la_t3, bp, -(int)(step * i));
                 FT_LA_ST_H_EMIT(&out, la_t3, sp, -(int)(step * (i + 1)));
             } else {
-                FT_LA_LD_D_EMIT(&out, la_t3, bp, -(int)(step * i));
-                FT_LA_ST_D_EMIT(&out, la_t3, sp, -(int)(step * (i + 1)));
+                FT_STACK_SLOT_LOAD(&out, la_t3, bp, -(int)(step * i));
+                FT_STACK_SLOT_STORE(&out, la_t3, sp, -(int)(step * (i + 1)));
             }
         }
         if (level) {
             if (word) {
                 FT_LA_ST_H_EMIT(&out, la_t1, sp, -(int)(step * (level + 1)));
             } else {
-                FT_LA_ST_D_EMIT(&out, la_t1, sp, -(int)(step * (level + 1)));
+                FT_STACK_SLOT_STORE(&out, la_t1, sp, -(int)(step * (level + 1)));
             }
         }
         if (word) {
@@ -566,7 +665,69 @@ static uint32_t ft_compat_direct_target(const FastTemplateFields *fields,
     return target;
 }
 
-/* Near transfers on a flat 32-bit stack use guest return addresses. */
+#ifndef QUICKTRANS_LATU
+/* In a 32-bit code segment the linear address wraps after adding the base.
+ * Keep the offset intact: CALL commits it to SP/ESP only after the store. */
+static int ft_emit_compat_segment_addr(uint32_t **out, int offset, int segment)
+{
+    int addr = ft_scratch_avoid3(offset, la_t1, la_r21);
+
+    ft_emit_load_env(out, addr, offsetof(CPUX86State, segs[segment].base),
+                     FT_LA_OPCODE_LD_D);
+    FT_LA_ADD_W_EMIT(out, addr, addr, offset);
+    FT_LA_BSTRPICK_D_EMIT(out, addr, addr, 31, 0);
+    return addr;
+}
+#endif
+
+static int ft_emit_compat_stack_addr(uint32_t **out, TranslationBlock *tb,
+                                     int offset)
+{
+#ifndef QUICKTRANS_LATU
+    if (tb->flags & HF_ADDSEG_MASK) {
+        return ft_emit_compat_segment_addr(out, offset, R_SS);
+    }
+#endif
+    return offset;
+}
+
+static bool ft_emit_compat_near_target(uint32_t **out, TranslationBlock *tb,
+                                       const FastTemplateFields *fields,
+                                       target_ulong pc, unsigned slot)
+{
+#ifndef QUICKTRANS_LATU
+    if (fields->modrm_mod != 3) {
+        if (!fields->addr32) {
+            return false;
+        }
+        if ((tb->flags & HF_ADDSEG_MASK) || fields->segment >= 0) {
+            FastTemplateFields offset_fields = *fields;
+            int segment = fields->segment;
+            int addr, base;
+
+            if (segment < 0) {
+                bool has_base = ft_base_from_modrm_sib_with_index(fields, &base);
+                segment = has_base && (base == rsp_index || base == rbp_index) ?
+                          R_SS : R_DS;
+            }
+            offset_fields.segment = -1;
+            if (!ft_emit_mem_addr(out, &offset_fields, &addr)) {
+                return false;
+            }
+            addr = ft_emit_compat_segment_addr(out, addr, segment);
+            if (slot == 2) {
+                FT_LA_LD_HU_EMIT(out, la_r21, addr, 0);
+            } else {
+                FT_LA_LD_WU_EMIT(out, la_r21, addr, 0);
+            }
+            return true;
+        }
+    }
+#endif
+    return slot == 2 ? ft_emit_load_rm16_zext(out, fields, pc, la_r21) :
+                       ft_emit_load_rm32_zext(out, fields, pc, la_r21);
+}
+
 static int ft_try_emit_compat_near_transfer(const FastTemplateFields *fields,
                                         TranslationBlock *tb,
                                         target_ulong pc, uint32_t *code)
@@ -575,16 +736,16 @@ static int ft_try_emit_compat_near_transfer(const FastTemplateFields *fields,
     int esp = ft_gpr(rsp_index);
     unsigned slot = fields->prefix2 == dt_X86_PREFIX_OPSIZE ? 2 : 4;
     uint32_t next = pc + fields->size;
+    bool stack16 = false;
 
 #ifndef QUICKTRANS_LATU
+    stack16 = !(tb->flags & HF_SS32_MASK);
     switch (fields->kind) {
     case FT_CALL_REL32:
     case FT_CALL_RM64:
     case FT_RET:
     case FT_RET_IMM16:
-        /* The stack and indirect operand accesses below use flat addresses. */
-        if (!(tb->flags & HF_CS32_MASK) || !(tb->flags & HF_SS32_MASK) ||
-            (tb->flags & HF_ADDSEG_MASK) || tb->cs_base) {
+        if (!(tb->flags & HF_CS32_MASK) || tb->cs_base) {
             return 0;
         }
         break;
@@ -598,19 +759,27 @@ static int ft_try_emit_compat_near_transfer(const FastTemplateFields *fields,
     case FT_RET_IMM16: {
         unsigned pop = slot + (uint16_t)fields->imm;
 
-        FT_LA_BSTRPICK_D_EMIT(&out, la_t0, esp, 31, 0);
+        int updated_sp = stack16 ? la_t0 : esp;
+        int addr;
+
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t0, esp, stack16 ? 15 : 31, 0);
+        addr = ft_emit_compat_stack_addr(&out, tb, la_t0);
         if (slot == 2) {
-            FT_LA_LD_HU_EMIT(&out, la_r21, la_t0, 0);
+            FT_LA_LD_HU_EMIT(&out, la_r21, addr, 0);
         } else {
-            FT_LA_LD_WU_EMIT(&out, la_r21, la_t0, 0);
+            FT_LA_LD_WU_EMIT(&out, la_r21, addr, 0);
         }
         if (ft_fits_simm12(pop)) {
-            FT_LA_ADDI_D_EMIT(&out, esp, esp, pop);
+            FT_LA_ADDI_D_EMIT(&out, updated_sp, esp, pop);
         } else {
             ft_emit_li32(&out, la_t0, pop);
-            FT_LA_ADD_D_EMIT(&out, esp, esp, la_t0);
+            FT_LA_ADD_D_EMIT(&out, updated_sp, esp, la_t0);
         }
-        FT_LA_BSTRPICK_D_EMIT(&out, esp, esp, 31, 0);
+        if (stack16) {
+            FT_LA_BSTRINS_D_EMIT(&out, esp, updated_sp, 15, 0);
+        } else {
+            FT_LA_BSTRPICK_D_EMIT(&out, esp, updated_sp, 31, 0);
+        }
 #ifndef QUICKTRANS_LATU
         if (!(tb->flags & HF_INHIBIT_IRQ_MASK)) {
             ft_emit_lats_soft_ras_pop(tb, &out, la_r21);
@@ -620,8 +789,7 @@ static int ft_try_emit_compat_near_transfer(const FastTemplateFields *fields,
     }
     case FT_CALL_RM64:
     case FT_JMP_RM64:
-        if (!(slot == 2 ? ft_emit_load_rm16_zext(&out, fields, pc, la_r21) :
-                          ft_emit_load_rm32_zext(&out, fields, pc, la_r21))) {
+        if (!ft_emit_compat_near_target(&out, tb, fields, pc, slot)) {
             return 0;
         }
         break;
@@ -633,19 +801,26 @@ static int ft_try_emit_compat_near_transfer(const FastTemplateFields *fields,
     }
 
     if (fields->kind == FT_CALL_REL32 || fields->kind == FT_CALL_RM64) {
+        int addr;
+
 #ifndef QUICKTRANS_LATU
         ft_emit_jrra_call_metadata(tb, &out, (uintptr_t)tb->tc.ptr, next,
                                    fields->kind == FT_CALL_REL32);
 #endif
         FT_LA_ADDI_D_EMIT(&out, la_t0, esp, -(int)slot);
-        FT_LA_BSTRPICK_D_EMIT(&out, la_t0, la_t0, 31, 0);
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t0, la_t0, stack16 ? 15 : 31, 0);
+        addr = ft_emit_compat_stack_addr(&out, tb, la_t0);
         ft_emit_li32(&out, la_t1, next);
         if (slot == 2) {
-            FT_LA_ST_H_EMIT(&out, la_t1, la_t0, 0);
+            FT_LA_ST_H_EMIT(&out, la_t1, addr, 0);
         } else {
-            FT_LA_ST_W_EMIT(&out, la_t1, la_t0, 0);
+            FT_LA_ST_W_EMIT(&out, la_t1, addr, 0);
         }
-        FT_LA_OR_EMIT(&out, esp, la_t0, la_zero);
+        if (stack16) {
+            FT_LA_BSTRINS_D_EMIT(&out, esp, la_t0, 15, 0);
+        } else {
+            FT_LA_OR_EMIT(&out, esp, la_t0, la_zero);
+        }
 #ifndef QUICKTRANS_LATU
         lsenv->tr_data->pc_next = next;
         ft_emit_lats_soft_ras_push(tb, &out, next);

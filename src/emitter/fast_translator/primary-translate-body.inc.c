@@ -549,6 +549,12 @@ decoded_block_ready:
         }
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
     defined(LATX_QUICKTRANS_RSP_SEARCH_ABI) && FT_WITH_RSP_MERGE
+            if (fields->kind == FT_MOV_RM64_R64 && rsp_merge_enabled && i > 0 &&
+                insn_emitted == 3 && ft_modrm_reg_index(fields) == rsp_index &&
+                fields_buf[i - 1].kind == FT_PUSH_R64) {
+                ft_rsp_merge_schedule_store(i, insn_code,
+                                            (insn_code - code) * sizeof(*code));
+            }
         }
         if (rsp_merge_enabled && (rsp_step || rsp_pending) &&
             (insn_emitted > 0 || ft_emit_zero_code_allowed(fields))) {
