@@ -1361,6 +1361,11 @@ static int ft_emit_xchg_template(const FastTemplateFields *fields, TranslationBl
                 return 0;
             }
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+            if ((is16 || is64) && dst == src &&
+                fields->prefix0 != dt_X86_PREFIX_LOCK) {
+                FT_LA_NOP_EMIT(&out);
+                break;
+            }
             if (!is64 && !is16 && dst == src &&
                 fields->prefix0 != dt_X86_PREFIX_LOCK &&
                 fields->segment < 0 && (tb->flags & HF_CS64_MASK)) {
@@ -1453,10 +1458,23 @@ static int ft_emit_xchg_template(const FastTemplateFields *fields, TranslationBl
         int src_val;
         int dst_val;
 
-        if (ft_rex_w(fields)) {
-            return 0;
-        }
         if (fields->modrm_mod == 3) {
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+            if (ft_modrm_reg_index(fields) == ft_modrm_rm_index(fields) &&
+                fields->prefix0 != dt_X86_PREFIX_LOCK) {
+                FT_LA_NOP_EMIT(&out);
+                break;
+            }
+            /* Without REX, codes n and n+4 select the two bytes of one GPR. */
+            if (fields->rex < 0 && (fields->modrm_reg ^ fields->modrm_rm) == 4 &&
+                fields->prefix0 != dt_X86_PREFIX_LOCK) {
+                int reg = ft_gpr(fields->modrm_reg & 3);
+
+                FT_LA_REVB_2H_EMIT(&out, la_t1, reg);
+                FT_LA_BSTRINS_D_EMIT(&out, reg, la_t1, 15, 0);
+                break;
+            }
+#endif
             if (!ft_emit_load_rm8(&out, fields, pc, &dst_val)) {
                 return 0;
             }
