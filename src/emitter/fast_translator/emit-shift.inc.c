@@ -192,7 +192,7 @@ static int ft_emit_rcl_rcr_template(const FastTemplateFields *fields, Translatio
     }
     FT_LA_X86MFFLAG_EMIT(&out, la_t1, CF_USEDEF_BIT);
     FT_LA_ANDI_EMIT(&out, la_t1, la_t1, 1);
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
     if (!is_mem)
 #endif
         FT_FLAG2(x86_op, src, count_reg);
@@ -257,7 +257,7 @@ static int ft_emit_rcl_rcr_template(const FastTemplateFields *fields, Translatio
     }
 
     if (is_mem) {
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
         /* Address formation may overwrite t0..t4. Keep the original value
          * and count until the store succeeds, leaving fault-time CF intact. */
         if (!fields->skip_flags) {
@@ -289,7 +289,7 @@ static int ft_emit_rcl_rcr_template(const FastTemplateFields *fields, Translatio
         default:
             return 0;
         }
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
         FT_FLAG2(x86_op, la_a0, la_a1);
 #endif
     } else {
@@ -302,6 +302,61 @@ static int ft_emit_rcl_rcr_template(const FastTemplateFields *fields, Translatio
     return (out - code);
 }
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+/* Keep both the original operand and the old flags live until the store
+ * succeeds. A halfword shift is one read-modify-write, even at a page end. */
+static int ft_emit_lats_narrow_right_mem(const FastTemplateFields *fields,
+                                         target_ulong pc, uint32_t *code,
+                                         int width, bool arithmetic,
+                                         bool variable, int count)
+{
+    uint32_t *out = code;
+    int addr;
+    if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+        return 0;
+    }
+    int offset = ft_mem_access_offset(fields, addr);
+    uint32_t load = width == 8 ?
+        (arithmetic ? FT_LA_OPCODE_LD_B : FT_LA_OPCODE_LD_BU) :
+        (arithmetic ? FT_LA_OPCODE_LD_H : FT_LA_OPCODE_LD_HU);
+    ft_emit_raw(&out, ft_gpr3_imm12(load, la_a0, addr, offset));
+
+    int value = la_a0;
+    if (variable) {
+        FT_LA_ANDI_EMIT(&out, la_a2, ft_gpr(rcx_index), 31);
+        ft_emit_raw(&out, ft_gpr3(arithmetic ? FT_LA_OPCODE_SRA_W :
+                                             FT_LA_OPCODE_SRL_W,
+                                  la_a1, la_a0, la_a2));
+        value = la_a1;
+    } else if (count) {
+        ft_emit_raw(&out, ft_gpr3_imm12(arithmetic ? FT_LA_OPCODE_SRAI_W :
+                                                   FT_LA_OPCODE_SRLI_W,
+                                        la_a1, la_a0, count));
+        value = la_a1;
+    }
+    ft_emit_raw(&out, ft_gpr3_imm12(width == 8 ? FT_LA_OPCODE_ST_B :
+                                                FT_LA_OPCODE_ST_H,
+                                   value, addr, offset));
+    if (!fields->skip_flags && (variable || count)) {
+        uint32_t reg_op = arithmetic ?
+            (width == 8 ? FT_LA_OPCODE_X86SRA_B : FT_LA_OPCODE_X86SRA_H) :
+            (width == 8 ? FT_LA_OPCODE_X86SRL_B : FT_LA_OPCODE_X86SRL_H);
+        if (variable || count >= width) {
+            if (!variable) {
+                FT_LA_ADDI_D_EMIT(&out, la_a2, la_zero, count);
+            }
+            ft_emit_raw(&out, ft_gpr2(reg_op, la_a0, la_a2));
+        } else {
+            uint32_t imm_op = arithmetic ?
+                (width == 8 ? FT_LA_OPCODE_X86SRAI_B : FT_LA_OPCODE_X86SRAI_H) :
+                (width == 8 ? FT_LA_OPCODE_X86SRLI_B : FT_LA_OPCODE_X86SRLI_H);
+            ft_emit_raw(&out, ft_gpr1_imm(imm_op, la_a0, count));
+        }
+    }
+    return out - code;
+}
+#endif
+
 static int ft_emit_shift_imm_template(const FastTemplateFields *fields, TranslationBlock *tb, target_ulong pc, uint32_t *code)
 {
     uint32_t *out = code;
@@ -311,6 +366,14 @@ static int ft_emit_shift_imm_template(const FastTemplateFields *fields, Translat
     int count = fields->kind == FT_SHIFT_RM_ONE ? 1 :
                 fields->imm & count_mask;
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    bool byte_operand = fields->opcode0 == 0xc0 || fields->opcode0 == 0xd0;
+    if (fields->modrm_mod != 3 && (ext == 5 || ext == 7) &&
+        (byte_operand || (!ft_rex_w(fields) && fields->prefix2 == dt_X86_PREFIX_OPSIZE))) {
+        return ft_emit_lats_narrow_right_mem(fields, pc, code, byte_operand ? 8 : 16,
+                                             ext == 7, false, count & 31);
+    }
+#endif
     if (ext == 2 || ext == 3) {
         return ft_emit_rcl_rcr_template(fields, tb, pc, code);
     }
@@ -345,7 +408,7 @@ static int ft_emit_shift_imm_template(const FastTemplateFields *fields, Translat
         int src;
         int result = la_t2;
         uint32_t x86_op;
-        uint32_t x86_reg_op;
+        uint32_t x86_reg_op = 0;
         uint32_t data_op;
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
@@ -389,11 +452,34 @@ static int ft_emit_shift_imm_template(const FastTemplateFields *fields, Translat
         default:
             return 0;
         }
+        int rotate_count = 0;
+
+        if (width < 32 && ext == 5) {
+#if !defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
+            FT_LA_BSTRPICK_D_EMIT(&out, result, src, width - 1, 0);
+            src = result;
+#endif
+        } else if (width == 8 && ext == 7) {
+#if !defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
+            FT_LA_EXT_W_B_EMIT(&out, result, src);
+            src = result;
+#endif
+        } else if (width == 16 && ext == 7) {
+#if !defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
+            FT_LA_EXT_W_H_EMIT(&out, result, src);
+            src = result;
+#endif
+        }
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (!fields->skip_flags) {
+            FT_LA_OR_EMIT(&out, la_a0, src, la_zero);
+        }
+#endif
         switch (ext) {
         case 0:
         case 1:
         {
-            int rotate_count = count;
+            rotate_count = count;
 
             if (width < 64) {
                 rotate_count %= width;
@@ -422,7 +508,9 @@ static int ft_emit_shift_imm_template(const FastTemplateFields *fields, Translat
             default:
                 return 0;
             }
+#if !(defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU))
             FT_FLAG1I(x86_op, src, rotate_count);
+#endif
             ft_emit_raw(&out,
                         ft_gpr3_imm12(data_op, result, src,
                                       ext == 0 ? width - rotate_count :
@@ -440,17 +528,13 @@ static int ft_emit_shift_imm_template(const FastTemplateFields *fields, Translat
                                        FT_LA_OPCODE_X86SLL_B;
             data_op = width == 64 ? FT_LA_OPCODE_SLLI_D :
                                     FT_LA_OPCODE_SLLI_W;
+#if !(defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU))
             ft_emit_shift_imm_flags(&out, fields, x86_op, x86_reg_op,
                                     src, width, count);
+#endif
             ft_emit_raw(&out, ft_gpr3_imm12(data_op, result, src, count));
             break;
         case 5:
-#if !defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
-            if (width < 32) {
-                FT_LA_BSTRPICK_D_EMIT(&out, result, src, width - 1, 0);
-                src = result;
-            }
-#endif
             x86_op = width == 64 ? FT_LA_OPCODE_X86SRLI_D :
                      width == 32 ? FT_LA_OPCODE_X86SRLI_W :
                      width == 16 ? FT_LA_OPCODE_X86SRLI_H :
@@ -461,8 +545,10 @@ static int ft_emit_shift_imm_template(const FastTemplateFields *fields, Translat
                                        FT_LA_OPCODE_X86SRL_B;
             data_op = width == 64 ? FT_LA_OPCODE_SRLI_D :
                                     FT_LA_OPCODE_SRLI_W;
+#if !(defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU))
             ft_emit_shift_imm_flags(&out, fields, x86_op, x86_reg_op,
                                     src, width, count);
+#endif
             ft_emit_raw(&out, ft_gpr3_imm12(data_op, result, src, count));
             break;
         case 7:
@@ -476,8 +562,10 @@ static int ft_emit_shift_imm_template(const FastTemplateFields *fields, Translat
                                        FT_LA_OPCODE_X86SRA_B;
             data_op = width == 64 ? FT_LA_OPCODE_SRAI_D :
                                     FT_LA_OPCODE_SRAI_W;
+#if !(defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU))
             ft_emit_shift_imm_flags(&out, fields, x86_op, x86_reg_op,
                                     src, width, count);
+#endif
             ft_emit_raw(&out, ft_gpr3_imm12(data_op, result, src, count));
             break;
         default:
@@ -507,6 +595,14 @@ static int ft_emit_shift_imm_template(const FastTemplateFields *fields, Translat
         default:
             return 0;
         }
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (ext <= 1) {
+            FT_FLAG1I(x86_op, la_a0, rotate_count);
+        } else {
+            ft_emit_shift_imm_flags(&out, fields, x86_op, x86_reg_op,
+                                    la_a0, width, count);
+        }
+#endif
         return (out - code);
     }
 
@@ -678,7 +774,7 @@ static int ft_emit_shift_imm_template(const FastTemplateFields *fields, Translat
             }
         } else if (width == 16) {
             FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(dst), result, 15, 0);
-        } else if (width == 32) {
+        } else if (width == 32 && !ft_omit_gpr_zext32(fields)) {
             FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(dst), ft_gpr(dst), 31, 0);
         }
     }
@@ -788,6 +884,14 @@ static int ft_emit_shift_cl_template(const FastTemplateFields *fields, Translati
     int ext = (fields->modrm >> 3) & 7;
     int count = ft_gpr(rcx_index);
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    bool byte_operand = fields->opcode0 == 0xd2;
+    if (fields->modrm_mod != 3 && (ext == 5 || ext == 7) &&
+        (byte_operand || (!ft_rex_w(fields) && fields->prefix2 == dt_X86_PREFIX_OPSIZE))) {
+        return ft_emit_lats_narrow_right_mem(fields, pc, code, byte_operand ? 8 : 16,
+                                             ext == 7, true, 0);
+    }
+#endif
     if (ext == 2 || ext == 3) {
         return ft_emit_rcl_rcr_template(fields, tb, pc, code);
     }
@@ -904,7 +1008,14 @@ static int ft_emit_shift_cl_template(const FastTemplateFields *fields, Translati
             }
             count_zero_branch = out;
             FT_LA_BEQ_EMIT(&out, count_zero_reg, la_zero, 0);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+            if (!fields->skip_flags) {
+                FT_LA_OR_EMIT(&out, la_a0, src, la_zero);
+                FT_LA_OR_EMIT(&out, la_a1, count, la_zero);
+            }
+#else
             FT_FLAG2(x86_op, src, count);
+#endif
             if (ext == 0) {
                 FT_LA_SUB_D_EMIT(&out, la_t3, la_zero, la_t3);
             }
@@ -912,9 +1023,13 @@ static int ft_emit_shift_cl_template(const FastTemplateFields *fields, Translati
             if (!fields->skip_flags && width < 32) {
                 int cf_bit = ext == 0 ? 0 : width - 1;
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+                FT_LA_BSTRPICK_D_EMIT(&out, la_a2, result, cf_bit, cf_bit);
+#else
                 FT_LA_BSTRPICK_D_EMIT(&out, la_t4, result,
                                       cf_bit, cf_bit);
                 FT_MTFLAG(la_t4, CF_USEDEF_BIT);
+#endif
             }
         } else {
             if (width < 32 && ext == 5) {
@@ -975,7 +1090,14 @@ static int ft_emit_shift_cl_template(const FastTemplateFields *fields, Translati
             default:
                 return 0;
             }
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+            if (!fields->skip_flags) {
+                FT_LA_OR_EMIT(&out, la_a0, src, la_zero);
+                FT_LA_OR_EMIT(&out, la_a1, count, la_zero);
+            }
+#else
             FT_FLAG2(x86_op, src, count);
+#endif
             ft_emit_raw(&out, ft_gpr3(data_op, result, src, count));
         }
 
@@ -1003,6 +1125,12 @@ static int ft_emit_shift_cl_template(const FastTemplateFields *fields, Translati
         default:
             return 0;
         }
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        FT_FLAG2(x86_op, la_a0, la_a1);
+        if ((ext == 0 || ext == 1) && !fields->skip_flags && width < 32) {
+            FT_MTFLAG(la_a2, CF_USEDEF_BIT);
+        }
+#endif
         if (ext == 0 || ext == 1) {
             *count_zero_branch = FT_LA_BEQ(count_zero_reg, la_zero,
                                            out - count_zero_branch);
@@ -1121,8 +1249,16 @@ static int ft_emit_shift_cl_template(const FastTemplateFields *fields, Translati
         uint32_t x86_op;
         uint32_t data_op;
 
-        FT_LA_BSTRPICK_D_EMIT(&out, la_t1, ft_gpr(rcx_index), 7, 0);
-        count = la_t1;
+#if defined(CONFIG_SOFTMMU)
+        if (fields->skip_flags && width >= 32) {
+            /* Native W/D shifts already mask the count to five/six bits. */
+            count = ft_gpr(rcx_index);
+        } else
+#endif
+        {
+            FT_LA_BSTRPICK_D_EMIT(&out, la_t1, ft_gpr(rcx_index), 7, 0);
+            count = la_t1;
+        }
         if (width == 8 && ft_modrm_rm_is_high8(fields)) {
             dst = ft_modrm_rm_high8_base_index(fields);
             if (dst >= GPR_NUM) {
@@ -1191,7 +1327,7 @@ static int ft_emit_shift_cl_template(const FastTemplateFields *fields, Translati
             }
         } else if (width == 16) {
             FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(dst), result, 15, 0);
-        } else if (width == 32) {
+        } else if (width == 32 && !ft_omit_gpr_zext32(fields)) {
             FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(dst), ft_gpr(dst), 31, 0);
         }
     }
@@ -1275,6 +1411,20 @@ static void ft_emit_toggle_of_from_bit0(uint32_t **out, int flags,
     FT_LA_XOR_EMIT(out, flags, flags, temp);
 }
 
+static void ft_emit_double_shift16_flags(uint32_t **out, bool left,
+                                         int rotated)
+{
+    /* The last bit shifted out and the previous sign are still in
+     * the rotated pair. PF, ZF and SF depend on the low word alone. */
+    FT_LA_BSTRPICK_D_EMIT(out, la_t0, rotated, left ? 16 : 31, left ? 16 : 31);
+    FT_LA_SRLI_W_EMIT(out, la_t1, rotated, left ? 16 : 14);
+    FT_LA_SRLI_W_EMIT(out, la_t3, rotated, 15);
+    FT_LA_XOR_EMIT(out, la_t1, la_t1, la_t3);
+    FT_LA_BSTRINS_D_EMIT(out, la_t0, la_t1, 11, 11);
+    ft_emit_raw(out, ft_gpr2(FT_LA_OPCODE_X86AND_H, rotated, rotated));
+    FT_LA_X86MTFLAG_EMIT(out, la_t0, 0x21);
+}
+
 /* The 16-bit double shifts mask the count to five bits. Rotate the two
  * words together, including when the count passes the width of one word. */
 static void ft_emit_double_shift16(uint32_t **out, bool left, bool immediate,
@@ -1292,16 +1442,7 @@ static void ft_emit_double_shift16(uint32_t **out, bool left, bool immediate,
         FT_LA_ROTR_W_EMIT(out, la_t2, la_t0, rotation);
     }
     if (!skip_flags) {
-        /* The last bit shifted out and the previous sign are still in
-         * the rotated pair. PF, ZF and SF depend on the low word alone. */
-        FT_LA_BSTRPICK_D_EMIT(out, la_t0, la_t2, left ? 16 : 31,
-                              left ? 16 : 31);
-        FT_LA_SRLI_W_EMIT(out, la_t1, la_t2, left ? 16 : 14);
-        FT_LA_SRLI_W_EMIT(out, la_t3, la_t2, 15);
-        FT_LA_XOR_EMIT(out, la_t1, la_t1, la_t3);
-        FT_LA_BSTRINS_D_EMIT(out, la_t0, la_t1, 11, 11);
-        ft_emit_raw(out, ft_gpr2(FT_LA_OPCODE_X86AND_H, la_t2, la_t2));
-        FT_LA_X86MTFLAG_EMIT(out, la_t0, 0x21);
+        ft_emit_double_shift16_flags(out, left, la_t2);
     }
 }
 
@@ -1312,6 +1453,12 @@ static int ft_emit_shld_shrd_template(const FastTemplateFields *fields, Translat
                    fields->kind == FT_SHLD_RM_R_CL;
     bool is_imm = fields->kind == FT_SHLD_RM_R_IMM8 ||
                   fields->kind == FT_SHRD_RM_R_IMM8;
+    bool is_mem = fields->modrm_mod != 3;
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    bool defer_flags = is_mem && !fields->skip_flags;
+#else
+    bool defer_flags = false;
+#endif
     int width = ft_shld_shrd_width(fields);
     int mask = width == 64 ? 63 : 31;
     int src = ft_modrm_reg_index(fields);
@@ -1328,7 +1475,7 @@ static int ft_emit_shld_shrd_template(const FastTemplateFields *fields, Translat
         /* Keep the memory read/write: zero count does not suppress faults.
          * An r32 destination still clears its upper half; flags are unchanged.
          */
-        if (fields->modrm_mod != 3) {
+        if (is_mem) {
             if (!ft_emit_store_shld_shrd_rm(&out, fields, pc, width, dst_value)) {
                 return 0;
             }
@@ -1359,12 +1506,11 @@ static int ft_emit_shld_shrd_template(const FastTemplateFields *fields, Translat
             FT_LA_BEQ_EMIT(&out, la_t4, la_zero, 0);
         }
         ft_emit_double_shift16(&out, is_shld, is_imm, fields->imm & mask,
-                               fields->skip_flags);
+                               fields->skip_flags || defer_flags);
     } else if (is_imm) {
         int count = fields->imm & mask;
-        int other_count;
+        int other_count = width - count;
 
-        other_count = width - count;
         if (is_shld) {
             FT_LA_SLLI_D_EMIT(&out, la_t2, la_t0, count);
             FT_LA_SRLI_D_EMIT(&out, la_t1, la_t1, other_count);
@@ -1373,7 +1519,7 @@ static int ft_emit_shld_shrd_template(const FastTemplateFields *fields, Translat
             FT_LA_SLLI_D_EMIT(&out, la_t1, la_t1, other_count);
         }
         FT_LA_OR_EMIT(&out, la_t2, la_t2, la_t1);
-        if (!fields->skip_flags) {
+        if (!fields->skip_flags && !defer_flags) {
             ft_emit_raw(&out, ft_gpr1_imm(x86_op, la_t0, count));
             FT_LA_X86MFFLAG_EMIT(&out, la_t1, 0x21);
             if (!is_shld && count == 1) {
@@ -1402,7 +1548,7 @@ static int ft_emit_shld_shrd_template(const FastTemplateFields *fields, Translat
             FT_LA_SLL_D_EMIT(&out, la_t1, la_t1, la_t3);
         }
         FT_LA_OR_EMIT(&out, la_t2, la_t2, la_t1);
-        if (!fields->skip_flags) {
+        if (!fields->skip_flags && !defer_flags) {
             ft_emit_raw(&out, ft_gpr2(x86_op, la_t0, la_t4));
             FT_LA_X86MFFLAG_EMIT(&out, la_t1, 0x21);
             if (!is_shld) {
@@ -1416,9 +1562,45 @@ static int ft_emit_shld_shrd_template(const FastTemplateFields *fields, Translat
         }
     }
 
-    if (!ft_emit_store_shld_shrd_rm(&out, fields, pc, width, la_t2)) {
+    if (defer_flags) {
+        if (width != 16) {
+            FT_LA_OR_EMIT(&out, la_a0, la_t0, la_zero);
+            if (!is_imm) {
+                FT_LA_OR_EMIT(&out, la_a2, la_t4, la_zero);
+            }
+        }
+        FT_LA_OR_EMIT(&out, la_a1, la_t2, la_zero);
+        if (!ft_emit_store_shld_shrd_rm(&out, fields, pc, width, la_a1)) {
+            return 0;
+        }
+        if (width == 16) {
+            ft_emit_double_shift16_flags(&out, is_shld, la_a1);
+        } else if (is_imm) {
+            int count = fields->imm & mask;
+            ft_emit_raw(&out, ft_gpr1_imm(x86_op, la_a0, count));
+            FT_LA_X86MFFLAG_EMIT(&out, la_t1, 0x21);
+            if (!is_shld && count == 1) {
+                ft_emit_toggle_of_from_bit0(&out, la_t1, ft_gpr(src), la_t3);
+            }
+            ft_emit_raw(&out, ft_gpr2(ft_shld_shrd_x86_and_op(width),
+                                      la_a1, la_a1));
+            FT_LA_X86MTFLAG_EMIT(&out, la_t1, 0x21);
+        } else {
+            ft_emit_raw(&out, ft_gpr2(x86_op, la_a0, la_a2));
+            FT_LA_X86MFFLAG_EMIT(&out, la_t1, 0x21);
+            if (!is_shld) {
+                FT_LA_ADDI_D_EMIT(&out, la_t3, la_a2, -1);
+                FT_LA_MASKNEZ_EMIT(&out, la_t3, ft_gpr(src), la_t3);
+                ft_emit_toggle_of_from_bit0(&out, la_t1, la_t3, la_t3);
+            }
+            ft_emit_raw(&out, ft_gpr2(ft_shld_shrd_x86_and_op(width),
+                                      la_a1, la_a1));
+            FT_LA_X86MTFLAG_EMIT(&out, la_t1, 0x21);
+        }
+    } else if (!ft_emit_store_shld_shrd_rm(&out, fields, pc, width, la_t2)) {
         return 0;
     }
+
     if (count_zero_branch) {
         *count_zero_branch = FT_LA_BEQ(la_t4, la_zero,
                                        out - count_zero_branch);
@@ -1432,6 +1614,13 @@ static int ft_emit_shr_rm_imm_template(const FastTemplateFields *fields, Transla
     int lhs;
     int count = fields->kind == FT_SHR_RM8_ONE ? 1 : fields->imm & 31;
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (fields->modrm_mod != 3) {
+        int width = fields->kind == FT_SHR_RM16_IMM8 ? 16 : 8;
+        return ft_emit_lats_narrow_right_mem(fields, pc, code, width, false,
+                                             false, count);
+    }
+#endif
     switch (fields->kind) {
     case FT_SHR_RM8_IMM8:
     case FT_SHR_RM8_ONE:
@@ -1440,11 +1629,28 @@ static int ft_emit_shr_rm_imm_template(const FastTemplateFields *fields, Transla
             !ft_emit_load_rm8(&out, fields, pc, &lhs)) {
             return 0;
         }
-        FT_FLAG1I(FT_LA_OPCODE_X86SRLI_B, lhs, count);
-        FT_LA_SRLI_W_EMIT(&out, la_t2, lhs, count);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (fields->modrm_mod != 3 && !fields->skip_flags) {
+            FT_LA_OR_EMIT(&out, la_a0, lhs, la_zero);
+        } else {
+            FT_FLAG1I(FT_LA_OPCODE_X86SRLI_B, lhs, count);
+        }
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t2, lhs, 7, 0);
+        FT_LA_SRLI_W_EMIT(&out, la_t2, la_t2, count);
         if (!ft_emit_store_rm8(&out, fields, pc, la_t2)) {
             return 0;
         }
+        if (fields->modrm_mod != 3) {
+            FT_FLAG1I(FT_LA_OPCODE_X86SRLI_B, la_a0, count);
+        }
+#else
+        FT_FLAG1I(FT_LA_OPCODE_X86SRLI_B, lhs, count);
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t2, lhs, 7, 0);
+        FT_LA_SRLI_W_EMIT(&out, la_t2, la_t2, count);
+        if (!ft_emit_store_rm8(&out, fields, pc, la_t2)) {
+            return 0;
+        }
+#endif
         break;
     case FT_SHR_RM16_IMM8:
         if (ft_rex_w(fields) || fields->modrm_reg != 5 ||
@@ -1452,11 +1658,28 @@ static int ft_emit_shr_rm_imm_template(const FastTemplateFields *fields, Transla
             !ft_emit_load_rm16(&out, fields, pc, &lhs)) {
             return 0;
         }
-        FT_FLAG1I(FT_LA_OPCODE_X86SRLI_H, lhs, count);
-        FT_LA_SRLI_W_EMIT(&out, la_t2, lhs, count);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (fields->modrm_mod != 3 && !fields->skip_flags) {
+            FT_LA_OR_EMIT(&out, la_a0, lhs, la_zero);
+        } else {
+            FT_FLAG1I(FT_LA_OPCODE_X86SRLI_H, lhs, count);
+        }
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t2, lhs, 15, 0);
+        FT_LA_SRLI_W_EMIT(&out, la_t2, la_t2, count);
         if (!ft_emit_store_rm16(&out, fields, pc, la_t2)) {
             return 0;
         }
+        if (fields->modrm_mod != 3) {
+            FT_FLAG1I(FT_LA_OPCODE_X86SRLI_H, la_a0, count);
+        }
+#else
+        FT_FLAG1I(FT_LA_OPCODE_X86SRLI_H, lhs, count);
+        FT_LA_BSTRPICK_D_EMIT(&out, la_t2, lhs, 15, 0);
+        FT_LA_SRLI_W_EMIT(&out, la_t2, la_t2, count);
+        if (!ft_emit_store_rm16(&out, fields, pc, la_t2)) {
+            return 0;
+        }
+#endif
         break;
     default:
         return 0;

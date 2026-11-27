@@ -10,7 +10,7 @@ mmx = s[a:b]
 assert 'int mask = ft_vscratch + 3;' in mmx
 assert 'count_src' not in mmx
 # The source/address setup is tested by passing either a guest register or scratch.
-a = mmx.index('            FT_LA_VREPLVEI_D_EMIT')
+a = mmx.index('#ifdef QUICKTRANS_LATU')
 mmx = '''int mmx_dst=dst, mask=ft_vscratch+3, count=ft_vscratch+1;
 bool is_left=kind<3, is_word=kind%3==0, is_dword=kind%3==1;\n''' + mmx[a:]
 a = s.index('            /* Keep the mask separate', s.index('if (id == dt_X86_INS_PSLLW'))
@@ -70,10 +70,15 @@ for(int family=0;family<2;family++)for(int kind=0;kind<8;kind++)for(int dst=0;ds
 int src=si==(family?8:16)?ft_vscratch:si;for(int r=0;r<32;r++){v[r][0]=0x8123456789abcdefULL^((uint64_t)r*0x101010101010101ULL);v[r][1]=~v[r][0];}v[src][0]=counts[c];
 uint64_t before[2],source[2],want[2]={0};memcpy(before,v[dst],16);memcpy(source,v[src],16);int w=kind<6?16<<(kind%3):kind==6?16:32;
 for(int i=0;i<(family?64:128)/w;i++){uint64_t x=lane(dst,w,i),y,n=counts[c];if(kind>=6)y=ash(x,w,n>=(unsigned)w?w-1:n);else if(n>=(unsigned)w)y=0;else y=kind<3?x<<n:x>>n;want[i*w/64]|=(y&(UINT64_MAX>>(64-w)))<<(i*w%64);}
-int n=emit(family,kind,dst,src,code);assert(n==(kind>=6?6:kind%3==2?6:5));assert(memcmp(v[dst],want,family?8:16)==0);if(src!=dst)assert(memcmp(v[src],source,16)==0);cases++;}
+int n=emit(family,kind,dst,src,code);int expected=kind>=6 || kind%3==2 ? 6 : 5;
+#ifdef QUICKTRANS_LATU
+if(family && kind<6)expected--;
+#endif
+assert(n==expected);assert(memcmp(v[dst],want,family?8:16)==0);if(src!=dst)assert(memcmp(v[src],source,16)==0);cases++;}
 printf("variable packed shifts: %u cases PASS\n",cases);}
 '''
 with tempfile.TemporaryDirectory() as d:
  p=Path(d)/'t.c';p.write_text(head+body+tail); exe=Path(d)/'t'
- subprocess.run([os.environ.get('CC','cc'),'-O2','-fsanitize=undefined','-fno-sanitize-recover=all',str(p),'-o',str(exe)],check=True)
- subprocess.run([str(exe)],check=True)
+ for flags in ([], ['-DQUICKTRANS_LATU']):
+  subprocess.run([os.environ.get('CC','cc'),*flags,'-O2','-fsanitize=undefined','-fno-sanitize-recover=all',str(p),'-o',str(exe)],check=True)
+  subprocess.run([str(exe)],check=True)

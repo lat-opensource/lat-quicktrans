@@ -458,6 +458,144 @@ static bool ft_emit_string_body(uint32_t **out,
     return false;
 }
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+static void ft_emit_rep_stos_fast64(uint32_t **out, bool is_stosq,
+                                    FastBranchLabel *done_label,
+                                    FastBranchFixup *done_fixup)
+{
+    int rcx_reg = ft_gpr(rcx_index);
+    int rdi_reg = ft_gpr(rdi_index);
+    int rax_reg = ft_gpr(rax_index);
+    int chunk_elems = is_stosq ? 8 : 64;
+    int val_reg = is_stosq ? rax_reg : la_t0;
+    FastBranchLabel peel_check = { 0 };
+    FastBranchLabel peel_done = { 0 };
+    FastBranchLabel loop64 = { 0 };
+    FastBranchLabel tail_fallback = { 0 };
+    FastBranchFixup df_fixup;
+    FastBranchFixup small_pre_fixup;
+    FastBranchFixup align8_fixup = { 0 };
+    FastBranchFixup peel_done_fixup;
+    FastBranchFixup peel_back_fixup;
+    FastBranchFixup small_post_fixup;
+    FastBranchFixup loop64_back_fixup;
+
+    /* The entry zero-count check has already run. df is +1 forward. */
+    ft_emit_load_env(out, la_t2, lsenv_offset_of_df(lsenv), FT_LA_OPCODE_LD_W);
+    ft_emit_branch_placeholder(out, &df_fixup, FT_BRANCH_BGE, la_zero, la_t2,
+                               &tail_fallback);
+
+    FT_LA_SLTUI_EMIT(out, la_t1, rcx_reg, chunk_elems);
+    ft_emit_branch_placeholder(out, &small_pre_fixup, FT_BRANCH_BNEZ, la_t1, 0,
+                               &tail_fallback);
+
+    if (is_stosq) {
+        /* Keep (rdi & 7) != 0 on scalar loop so peeling reaches rdi % 64. */
+        FT_LA_ANDI_EMIT(out, la_t1, rdi_reg, 7);
+        ft_emit_branch_placeholder(out, &align8_fixup, FT_BRANCH_BNEZ, la_t1,
+                                   0, &tail_fallback);
+    }
+
+    /* Alignment peel up to 64B boundary; rcx remains >= 1 afterward. */
+    ft_bind_branch_label(&peel_check, *out);
+    FT_LA_ANDI_EMIT(out, la_t1, rdi_reg, 63);
+    ft_emit_branch_placeholder(out, &peel_done_fixup, FT_BRANCH_BEQ, la_t1,
+                               la_zero, &peel_done);
+    if (is_stosq) {
+        FT_LA_ST_D_EMIT(out, rax_reg, rdi_reg, 0);
+        FT_LA_ADDI_D_EMIT(out, rdi_reg, rdi_reg, 8);
+    } else {
+        FT_LA_ST_B_EMIT(out, rax_reg, rdi_reg, 0);
+        FT_LA_ADDI_D_EMIT(out, rdi_reg, rdi_reg, 1);
+    }
+    FT_LA_ADDI_D_EMIT(out, rcx_reg, rcx_reg, -1);
+    ft_emit_branch_placeholder(out, &peel_back_fixup, FT_BRANCH_B, 0, 0,
+                               &peel_check);
+
+    ft_bind_branch_label(&peel_done, *out);
+    ft_resolve_branch_fixup(&peel_done_fixup);
+    ft_resolve_branch_fixup(&peel_back_fixup);
+
+    FT_LA_SLTUI_EMIT(out, la_t1, rcx_reg, chunk_elems);
+    ft_emit_branch_placeholder(out, &small_post_fixup, FT_BRANCH_BNEZ, la_t1,
+                               0, &tail_fallback);
+
+    if (!is_stosq) {
+        FT_LA_BSTRPICK_D_EMIT(out, la_t0, rax_reg, 7, 0);
+        FT_LA_SLLI_D_EMIT(out, la_t1, la_t0, 8);
+        FT_LA_OR_EMIT(out, la_t0, la_t0, la_t1);
+        FT_LA_SLLI_D_EMIT(out, la_t1, la_t0, 16);
+        FT_LA_OR_EMIT(out, la_t0, la_t0, la_t1);
+        FT_LA_SLLI_D_EMIT(out, la_t1, la_t0, 32);
+        FT_LA_OR_EMIT(out, la_t0, la_t0, la_t1);
+    }
+
+    /* Aligned 64B chunk loop: all 8 qwords share one 4KB page so #PF hits +0. */
+    ft_bind_branch_label(&loop64, *out);
+    for (int off = 0; off < 64; off += 8) {
+        FT_LA_ST_D_EMIT(out, val_reg, rdi_reg, off);
+    }
+    FT_LA_ADDI_D_EMIT(out, rdi_reg, rdi_reg, 64);
+    FT_LA_ADDI_D_EMIT(out, rcx_reg, rcx_reg, -chunk_elems);
+    FT_LA_SLTUI_EMIT(out, la_t1, rcx_reg, chunk_elems);
+    ft_emit_branch_placeholder(out, &loop64_back_fixup, FT_BRANCH_BEQ, la_t1,
+                               la_zero, &loop64);
+
+    ft_emit_branch_placeholder(out, done_fixup, FT_BRANCH_BEQ, rcx_reg,
+                               la_zero, done_label);
+
+    ft_bind_branch_label(&tail_fallback, *out);
+    ft_resolve_branch_fixup(&df_fixup);
+    ft_resolve_branch_fixup(&small_pre_fixup);
+    if (is_stosq) {
+        ft_resolve_branch_fixup(&align8_fixup);
+    }
+    ft_resolve_branch_fixup(&small_post_fixup);
+    ft_resolve_branch_fixup(&loop64_back_fixup);
+}
+
+static void ft_emit_rep_movs_group(uint32_t **out, int bytes,
+                                   FastBranchLabel *done, FastBranchFixup *end)
+{
+    int si = ft_gpr(rsi_index), di = ft_gpr(rdi_index), count = ft_gpr(rcx_index);
+    FastBranchLabel scalar = { 0 }, group = { 0 };
+    FastBranchFixup backward, unaligned, small, again;
+
+    ft_emit_load_env(out, la_t2, lsenv_offset_of_df(lsenv), FT_LA_OPCODE_LD_W);
+    ft_emit_branch_placeholder(out, &backward, FT_BRANCH_BGE, la_zero, la_t2, &scalar);
+    if (bytes == 8) {
+        FT_LA_OR_EMIT(out, la_t0, si, di);
+        FT_LA_ANDI_EMIT(out, la_t0, la_t0, 7);
+        ft_emit_branch_placeholder(out, &unaligned, FT_BRANCH_BNEZ, la_t0, 0, &scalar);
+    }
+    ft_bind_branch_label(&group, *out);
+    FT_LA_SLTUI_EMIT(out, la_t0, count, 4);
+    ft_emit_branch_placeholder(out, &small, FT_BRANCH_BNEZ, la_t0, 0, &scalar);
+    /* Widening byte loads/stores changes device and alias semantics. */
+    for (int i = 0; i < 4; i++) {
+        if (bytes == 8) {
+            FT_LA_LD_D_EMIT(out, la_t0, si, 0);
+            FT_LA_ST_D_EMIT(out, la_t0, di, 0);
+        } else {
+            FT_LA_LD_BU_EMIT(out, la_t0, si, 0);
+            FT_LA_ST_B_EMIT(out, la_t0, di, 0);
+        }
+        FT_LA_ADDI_D_EMIT(out, si, si, bytes);
+        FT_LA_ADDI_D_EMIT(out, di, di, bytes);
+        FT_LA_ADDI_D_EMIT(out, count, count, -1);
+    }
+    ft_emit_branch_placeholder(out, end, FT_BRANCH_BEQ, count, la_zero, done);
+    ft_emit_branch_placeholder(out, &again, FT_BRANCH_B, 0, 0, &group);
+    ft_bind_branch_label(&scalar, *out);
+    ft_resolve_branch_fixup(&backward);
+    if (bytes == 8) {
+        ft_resolve_branch_fixup(&unaligned);
+    }
+    ft_resolve_branch_fixup(&small);
+    ft_resolve_branch_fixup(&again);
+}
+#endif
+
 static int ft_emit_string_template(const FastTemplateFields *fields, TranslationBlock *tb, target_ulong pc, uint32_t *code)
 {
     uint32_t *out = code;
@@ -470,6 +608,19 @@ static int ft_emit_string_template(const FastTemplateFields *fields, Translation
     FastBranchLabel loop = { 0 };
     FastBranchLabel zero_count = { 0 };
     FastBranchFixup zero_count_fixup;
+
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    bool fast_stos = tb && (tb->flags & HF_CS64_MASK) && !fields->addr32 &&
+                     fields->prefix0 == dt_X86_PREFIX_REP &&
+                     (fields->id == dt_X86_INS_STOSB || fields->id == dt_X86_INS_STOSQ);
+    bool fast_movs = tb && (tb->flags & HF_HAMT_EN_MASK) &&
+                     (tb->flags & (HF_CS64_MASK | HF_AC_MASK | HF_ADDSEG_MASK)) == HF_CS64_MASK &&
+                     !(tb->cflags & CF_USE_ICOUNT) && !option_split_strins &&
+                     !fields->addr32 && fields->prefix0 == dt_X86_PREFIX_REP &&
+                     fields->segment != fs_index && fields->segment != gs_index &&
+                     (fields->id == dt_X86_INS_MOVSB || fields->id == dt_X86_INS_MOVSQ);
+    FastBranchFixup fast_done;
+#endif
 
     (void)tb;
     (void)pc;
@@ -494,7 +645,7 @@ static int ft_emit_string_template(const FastTemplateFields *fields, Translation
                  ft_string_is_scas(fields->id);
 
     if (rep) {
-#ifdef QUICKTRANS_LATU
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
         if (fields->addr32) {
             FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rcx_index),
                                 ft_gpr(rcx_index), 31, 0);
@@ -503,6 +654,14 @@ static int ft_emit_string_template(const FastTemplateFields *fields, Translation
         ft_emit_branch_placeholder(&out, &zero_count_fixup, FT_BRANCH_BEQ,
                                    ft_gpr(rcx_index), la_zero, &zero_count);
     }
+
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (fast_stos) {
+        ft_emit_rep_stos_fast64(&out, bytes == 8, &zero_count, &fast_done);
+    } else if (fast_movs) {
+        ft_emit_rep_movs_group(&out, bytes, &zero_count, &fast_done);
+    }
+#endif
 
 #ifdef QUICKTRANS_LATU
     /* Native-width accesses and t1 address scratch leave t2 intact,
@@ -546,6 +705,11 @@ static int ft_emit_string_template(const FastTemplateFields *fields, Translation
         }
         ft_bind_branch_label(&zero_count, out);
         ft_resolve_branch_fixup(&zero_count_fixup);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (fast_stos || fast_movs) {
+            ft_resolve_branch_fixup(&fast_done);
+        }
+#endif
     }
 
     return (out - code);
@@ -590,6 +754,10 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
     FastBranchLabel loop = { 0 };
     FastBranchLabel cleanup = { 0 };
     FastBranchFixup zero_count_fixup;
+#ifdef LATX_HAS_REP_INS_HELPER
+    FastBranchFixup bulk_done;
+    bool bulk;
+#endif
 
     if (!tb || !ft_string_width(fields, &bytes)) {
         return 0;
@@ -609,10 +777,36 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
     ft_emit_host_stack_end(&out);
 
     if (rep) {
+        int count = ft_gpr(rcx_index);
+        if (is_in && fields->addr32 && (tb->flags & HF_CS64_MASK)) {
+            FT_LA_BSTRPICK_D_EMIT(&out, la_t0, count, 31, 0);
+            count = la_t0;
+        }
         ft_emit_branch_placeholder(&out, &zero_count_fixup, FT_BRANCH_BEQ,
                                    ft_gpr(rcx_index), la_zero, &cleanup);
     }
 
+#ifdef LATX_HAS_REP_INS_HELPER
+    bulk = is_in && rep && bytes >= 2 && (tb->flags & HF_CS64_MASK) &&
+           !(tb->cflags & CF_USE_ICOUNT) && !option_split_strins;
+    if (bulk) {
+        static_context = ft_emit_nofp_helper_prologue(&out);
+        ft_emit_li64(&out, la_t0, pc);
+        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv), FT_LA_OPCODE_ST_D);
+        ft_emit_cpu_env_ptr(&out, la_a0);
+        FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, bytes * 8);
+        FT_LA_ADDI_D_EMIT(&out, la_a2, la_zero, fields->addr32 ? 4 : 8);
+        ft_emit_default_helper_call(&out, (void *)helper_rep_ins, 1u << 0, static_context);
+        ft_emit_nofp_helper_epilogue(&out, static_context);
+        int count = ft_gpr(rcx_index);
+        if (fields->addr32) {
+            FT_LA_BSTRPICK_D_EMIT(&out, la_t0, count, 31, 0);
+            count = la_t0;
+        }
+        ft_emit_branch_placeholder(&out, &bulk_done, FT_BRANCH_BEQ,
+                                   count, la_zero, &cleanup);
+    }
+#endif
     ft_bind_branch_label(&loop, out);
     if (is_in) {
         if (!ft_emit_string_addr(&out, la_t4, ft_gpr(rdi_index),
@@ -670,11 +864,19 @@ static int ft_emit_string_io_template(const FastTemplateFields *fields,
 
         FT_LA_ADDI_D_EMIT(&out, ft_gpr(rcx_index),
                           ft_gpr(rcx_index), -1);
+        if (is_in && fields->addr32 && (tb->flags & HF_CS64_MASK)) {
+            FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rcx_index), ft_gpr(rcx_index), 31, 0);
+        }
         ft_emit_branch_placeholder(&out, &loop_fixup, FT_BRANCH_BNE,
                                    ft_gpr(rcx_index), la_zero, &loop);
         ft_resolve_branch_fixup(&loop_fixup);
         ft_bind_branch_label(&cleanup, out);
         ft_resolve_branch_fixup(&zero_count_fixup);
+#ifdef LATX_HAS_REP_INS_HELPER
+        if (bulk) {
+            ft_resolve_branch_fixup(&bulk_done);
+        }
+#endif
     }
 
     ft_emit_host_stack_begin(&out);

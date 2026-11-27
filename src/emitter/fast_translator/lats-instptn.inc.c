@@ -91,6 +91,36 @@ static void ft_lats_pattern_inputs(FastTemplateFields *head, FastTemplateFields 
     }
 }
 
+/* The caller has already checked the legacy condition and option bit. */
+static bool ft_lats_fold_cmp_imm(const FastTemplateFields *head,
+                                 FastTemplateFields *tail)
+{
+    int lhs;
+    if (head->alu_op != FT_ALU_CMP) return false;
+    if (head->alu_form == FT_ALU_FORM_ACC_IMM) {
+        lhs = rax_index;
+    } else if (head->alu_form == FT_ALU_FORM_RM_IMM && head->modrm_mod == 3 &&
+               !(head->alu_width == 8 && ft_modrm_rm_is_high8(head))) {
+        lhs = head->modrm_rm_index;
+    } else {
+        return false;
+    }
+    if (tail->kind == FT_JCC_REL) {
+        int cc = ft_pattern_cc(tail) & ~1;
+        if ((cc != FT_CC_B && cc != FT_CC_L) ||
+            !ft_fits_simm12(ft_lats_cmp_imm_value(head->imm, head->alu_width,
+                                                  cc == FT_CC_L))) {
+            return false;
+        }
+    }
+    tail->direct_cmp_lhs_gpr = lhs;
+    tail->direct_cmp_rhs_gpr = -1;
+    tail->direct_cmp_width = head->alu_width;
+    tail->pattern_cmp_imm = head->imm;
+    tail->pattern_inputs = FT_PATTERN_CMP_IMM;
+    return true;
+}
+
 static void ft_lats_analyze_jcc(FastTemplateFields *fields,
                                 const FastTemplateRuntimeInfo **meta, int count)
 {
@@ -107,6 +137,9 @@ static void ft_lats_analyze_jcc(FastTemplateFields *fields,
     if (!bit || !ft_instptn_enabled(bit)) return;
 
     ft_analyze_direct_jcc_pair(head, tail, gap);
+    /* Keep the captured operands across gaps, including faulting loads. */
+    if (!gap && tail->direct_cmp_lhs_gpr < 0 &&
+        ft_lats_fold_cmp_imm(head, tail)) return;
     if (tail->direct_cmp_lhs_gpr >= 0) {
         for (int j = i + 1; j < count - 1; j++) {
             if (!ft_direct_gap_is_safe(&fields[j], meta[j], tail->direct_cmp_lhs_gpr,
@@ -134,7 +167,8 @@ static void ft_lats_analyze_conditions(FastTemplateFields *fields, int count)
         bool cmp = head->alu_op == FT_ALU_CMP;
         if (!cmp && head->alu_op != FT_ALU_TEST) continue;
         if (cmp && next->alu_op == FT_ALU_SBB && ft_lats_same_reg(next)) {
-            if (next->direct_cmp_lhs_gpr < 0 && ft_instptn_enabled(FT_INSTPTN_CMP_SBB))
+            if (next->direct_cmp_lhs_gpr < 0 && ft_instptn_enabled(FT_INSTPTN_CMP_SBB) &&
+                !ft_lats_fold_cmp_imm(head, next))
                 ft_lats_pattern_inputs(head, next);
             continue;
         }
@@ -144,6 +178,7 @@ static void ft_lats_analyze_conditions(FastTemplateFields *fields, int count)
         bool rematerialize = ft_direct_alu_reg_operands(head, &lhs, &rhs) &&
                              (cmp || lhs == rhs);
         if (!cmp) rhs = -1;
+        bool imm_live = cmp;
         for (int j = i + 1; j < count && j <= i + 4; j++) {
             FastTemplateFields *consumer = &fields[j];
             if (!ft_is_xxcc_consumer(consumer)) break;
@@ -158,7 +193,11 @@ static void ft_lats_analyze_conditions(FastTemplateFields *fields, int count)
                 consumer->direct_cmp_width = head->alu_width;
                 consumer->direct_branch_kind = kind;
                 rematerialize = ft_xxcc_gap_is_safe(consumer, lhs, rhs);
+            } else if (imm_live && consumer->modrm_mod == 3 &&
+                       ft_lats_fold_cmp_imm(head, consumer)) {
+                imm_live = ft_xxcc_gap_is_safe(consumer, consumer->direct_cmp_lhs_gpr, -1);
             } else {
+                imm_live = false;
                 ft_lats_pattern_inputs(head, consumer);
                 rematerialize = false;
             }

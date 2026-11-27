@@ -6,17 +6,42 @@
 
 /* r/m load-store emit helpers. */
 
-static int ft_store_preserve_src(uint32_t **out,
-                                  const FastTemplateFields *fields, int src_reg)
+#if (defined(CONFIG_SOFTMMU) || defined(QUICKTRANS_LATU)) && defined(__linux__) && defined(__loongarch__)
+#include <asm/hwcap.h>
+#include "elf.h"
+#endif
+
+static inline bool ft_rip_access_single(target_ulong address, unsigned width)
 {
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    if (!(address & (width - 1))) {
+        return true;
+    }
+#if defined(CONFIG_SOFTMMU) && defined(HWCAP_LOONGARCH_UAL)
+    return (address & 4095) <= 4096 - width &&
+           (qemu_getauxval(AT_HWCAP) & HWCAP_LOONGARCH_UAL);
+#else
+    return false;
+#endif
+}
+
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
+static inline bool ft_store_address_needs_no_scratch(const FastTemplateFields *fields)
+{
     int base;
 
     /* A native-width base+small-displacement address emits no instructions.
      * Its GPR base cannot alias the temporary value register. */
-    if (!fields->addr32 && fields->segment < 0 &&
-        ft_fits_simm12(fields->disp) &&
-        ft_base_from_modrm_sib(fields, &base)) {
+    return !fields->addr32 && fields->segment < 0 &&
+           ft_fits_simm12(fields->disp) &&
+           ft_base_from_modrm_sib(fields, &base);
+}
+#endif
+
+static int ft_store_preserve_src(uint32_t **out,
+                                  const FastTemplateFields *fields, int src_reg)
+{
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
+    if (ft_store_address_needs_no_scratch(fields)) {
         return src_reg;
     }
 #else
@@ -63,7 +88,7 @@ static bool ft_emit_load_rm64(uint32_t **out, const FastTemplateFields *fields,
         if (!ft_emit_guest_addr(out, la_t1, target)) {
             return false;
         }
-        if ((target & 7) == 0) {
+        if (ft_rip_access_single(target, 8)) {
             FT_LA_LD_D_EMIT(out, la_t0, la_t1, 0);
             *src_reg = la_t0;
             return true;
@@ -110,7 +135,7 @@ static bool ft_emit_load_rm16(uint32_t **out, const FastTemplateFields *fields,
         if (!ft_emit_guest_addr(out, la_t1, target)) {
             return false;
         }
-        if (target & 1) {
+        if (!ft_rip_access_single(target, 2)) {
             FT_LA_LD_BU_EMIT(out, la_t0, la_t1, 0);
             FT_LA_LD_BU_EMIT(out, la_t2, la_t1, 1);
             FT_LA_SLLI_D_EMIT(out, la_t2, la_t2, 8);
@@ -137,7 +162,7 @@ static bool ft_emit_load_rm16(uint32_t **out, const FastTemplateFields *fields,
 }
 
 /* Load a zero-extended word directly into the consumer's temporary.  Keep
- * byte-wise loads for odd RIP-relative addresses, including fault behavior. */
+ * byte-wise loads when the RIP access must be split. */
 static bool ft_emit_load_rm16_zext(uint32_t **out,
                                   const FastTemplateFields *fields,
                                   target_ulong pc, int dst)
@@ -147,7 +172,7 @@ static bool ft_emit_load_rm16_zext(uint32_t **out,
 
     if (fields->modrm_mod == 3 ||
         (ft_rip_relative_mem(fields) &&
-         ((pc + fields->size + fields->disp) & 1))) {
+         !ft_rip_access_single(pc + fields->size + fields->disp, 2))) {
         if (!ft_emit_load_rm16(out, fields, pc, &src)) {
             return false;
         }
@@ -189,7 +214,7 @@ static bool ft_emit_load_rm32(uint32_t **out, const FastTemplateFields *fields,
         if (!ft_emit_guest_addr(out, la_t1, target)) {
             return false;
         }
-        if (target & 3) {
+        if (!ft_rip_access_single(target, 4)) {
             FT_LA_LD_BU_EMIT(out, la_t0, la_t1, 0);
             for (int i = 1; i < 4; ++i) {
                 FT_LA_LD_BU_EMIT(out, la_t2, la_t1, i);
@@ -217,7 +242,7 @@ static bool ft_emit_load_rm32(uint32_t **out, const FastTemplateFields *fields,
     }
 }
 
-/* Preserve the existing byte-wise RIP-relative unaligned access sequence. */
+/* Keep the split-load result zero-extended as well. */
 static bool ft_emit_load_rm32_zext(uint32_t **out,
                                   const FastTemplateFields *fields,
                                   target_ulong pc, int dst)
@@ -227,7 +252,7 @@ static bool ft_emit_load_rm32_zext(uint32_t **out,
 
     if (fields->modrm_mod == 3 ||
         (ft_rip_relative_mem(fields) &&
-         ((pc + fields->size + fields->disp) & 3))) {
+         !ft_rip_access_single(pc + fields->size + fields->disp, 4))) {
         if (!ft_emit_load_rm32(out, fields, pc, &src)) {
             return false;
         }
@@ -292,6 +317,21 @@ static bool ft_emit_load_rm8(uint32_t **out, const FastTemplateFields *fields,
         return true;
     }
 }
+
+#if defined(CONFIG_SOFTMMU)
+static bool ft_split_rip_store(const FastTemplateFields *fields,
+                               target_ulong address, unsigned int width)
+{
+    /* Keep a crossing MOV as one guest-width store so the memory path
+     * can fault on the second page before writing the first page. */
+    if (fields->id == dt_X86_INS_MOV && (address & 4095) > 4096 - width) {
+        return false;
+    }
+    return !ft_rip_access_single(address, width);
+}
+#else
+#define ft_split_rip_store(fields, address, width) (!ft_rip_access_single(address, width))
+#endif
 
 static bool ft_emit_store_rm64(uint32_t **out, const FastTemplateFields *fields,
                                target_ulong pc, int src_reg)

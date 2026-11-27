@@ -249,6 +249,11 @@ static void fd_set_segment(FDState *s, dt_cs_x86_op *opnd)
     /* else: leave as INVALID (default) */
 }
 
+void fd_set_segment_s(FDState *s, void *opnd)
+{
+    fd_set_segment(s, (dt_cs_x86_op *)opnd);
+}
+
 int fd_decode_mem_addr(FDState *s, dt_cs_x86_op *opnd,
                                int mod, int rm_raw, int *out_base, int *out_index)
 {

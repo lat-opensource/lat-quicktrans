@@ -120,6 +120,11 @@ bool latx_fast_translate_sample_for_bench(CPUArchState *env,
 #include "ir1.h"
 #include "latx-options.h"
 #ifndef QUICKTRANS_LATU
+#ifdef CONFIG_SOFTMMU
+#include "accel/tcg/tb-hash.h"
+#include "latx-intb-sys.h"
+#include "latx-sys-hamt.h"
+#endif
 #include "latx-misc.h"
 #include "latx-ras.h"
 #include "latx-static-codes.h"
@@ -339,7 +344,7 @@ static ADDR ft_context_switch_retn_target(int succ_id)
                                      lsenv->tr_data->tcg_region_offset);
 }
 
-static ADDR ft_intb_lookup_target(TranslationBlock *tb)
+static ADDR ft_intb_lookup_target(TranslationBlock *tb, bool after_inline_njc)
 {
     CPUState *cpu = current_cpu;
     CPUArchState *env = cpu ? cpu->env_ptr : NULL;
@@ -347,10 +352,24 @@ static ADDR ft_intb_lookup_target(TranslationBlock *tb)
     int fid = fsht_flags_to_id(tb->flags);
 
     if (option_flaged_sht && fid >= 0) {
+#ifdef CONFIG_SOFTMMU
+        if (after_inline_njc && GET_SC_TABLE(mtcc_id, intb_fsht_after_njc[fid])) {
+            return (ADDR)GET_SC_TABLE_OFFSET(
+                mtcc_id, intb_fsht_after_njc[fid],
+                lsenv->tr_data->tcg_region_offset);
+        }
+#endif
         return (ADDR)GET_SC_TABLE_OFFSET(
             mtcc_id, intb_fsht_lookup[fid],
             lsenv->tr_data->tcg_region_offset);
     }
+#ifdef CONFIG_SOFTMMU
+    if (!intb_njc_inline_enabled() && latx_jmp_cache_compact_enabled() &&
+        (tb->flags & HF_CS64_MASK)) {
+        return (ADDR)GET_SC_TABLE_OFFSET(mtcc_id, intb_lookup_compact,
+                                         lsenv->tr_data->tcg_region_offset);
+    }
+#endif
     return (ADDR)GET_SC_TABLE_OFFSET(mtcc_id, intb_lookup,
                                      lsenv->tr_data->tcg_region_offset);
 }
@@ -379,9 +398,33 @@ static void ft_set_insn_end_off(int index, int end_off)
     tcg_ctx->gen_insn_end_off[index] = end_off;
 }
 
-static bool ft_system_primary_insn_supported(const FastTemplateFields *fields)
+static bool ft_system_primary_insn_supported(TranslationBlock *tb,
+                                             const FastTemplateFields *fields)
 {
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (!tb || (tb_cflags(tb) & CF_PARALLEL)) {
+        return true;
+    }
+    /* Serial blocks cannot retry a host atomic in an exclusive step. */
+    if (fields->prefix0 == dt_X86_PREFIX_LOCK) {
+        return false;
+    }
+    if (fields->modrm >= 0 && fields->modrm_mod != 3) {
+        switch (fields->id) {
+        case dt_X86_INS_XCHG:
+        case dt_X86_INS_XADD:
+        case dt_X86_INS_CMPXCHG:
+        case dt_X86_INS_CMPXCHG8B:
+        case dt_X86_INS_CMPXCHG16B:
+            return false;
+        default:
+            break;
+        }
+    }
+#else
+    (void)tb;
     (void)fields;
+#endif
     return true;
 }
 
@@ -838,7 +881,9 @@ static FtEmitCacheKey ft_emit_cache_key(const FastTemplateFields *fields)
                 ((uint64_t)fields->direct_float_xx << 10) |
                 ((uint64_t)fields->omit_zext32 << 11) |
                 ((uint64_t)fields->scalar_direct_dst << 12) |
-                ((uint64_t)fields->pattern_inputs << 13),
+                ((uint64_t)fields->pattern_inputs << 13) |
+                (fields->pattern_inputs == FT_PATTERN_CMP_IMM ?
+                 (uint64_t)(uint32_t)fields->pattern_cmp_imm << 32 : 0),
         },
     };
 
@@ -1580,6 +1625,11 @@ static const FastTemplateRuntimeInfo ft_template_runtime_table[FT_KIND_COUNT] = 
     [FT_HELPER_INT] = { .terminal_exit = true },
     [FT_HELPER_INT3] = { .terminal_exit = true },
     [FT_HELPER_INTO] = { .eflag_use = OF_USEDEF_BIT },
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    [FT_POPFQ] = { .terminal_exit = true },
+    [FT_CLAC] = { .terminal_exit = true },
+    [FT_STAC] = { .terminal_exit = true },
+#endif
     [FT_HELPER_IRET] = { .terminal_exit = true },
     [FT_HELPER_IRETD] = { .terminal_exit = true },
     [FT_HELPER_IRETQ] = { .terminal_exit = true },
@@ -1592,15 +1642,28 @@ static const FastTemplateRuntimeInfo ft_template_runtime_table[FT_KIND_COUNT] = 
     [FT_HELPER_UD0] = { .terminal_exit = true },
     [FT_HELPER_UD1] = { .terminal_exit = true },
     [FT_HELPER_UD2] = { .terminal_exit = true },
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    [FT_HELPER_LDMXCSR] = { .terminal_exit = true },
+#endif
     [FT_HELPER_FXSAVE] = { .uses_x87_top = true },
-    [FT_HELPER_FXRSTOR] = { .uses_x87_top = true },
+    [FT_HELPER_FXRSTOR] = {
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        .terminal_exit = true,
+#endif
+        .uses_x87_top = true,
+    },
     [FT_HELPER_XSAVE] = { .uses_x87_top = true },
     [FT_HELPER_XRSTOR] = {
         .terminal_exit = true,
         .uses_x87_top = true,
     },
     [FT_HELPER_XSAVEOPT] = { .uses_x87_top = true },
-    [FT_HELPER_FNSAVE] = { .uses_x87_top = true },
+    [FT_HELPER_FNSAVE] = {
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        .terminal_exit = true,
+#endif
+        .uses_x87_top = true,
+    },
     [FT_HELPER_FRSTOR] = { .uses_x87_top = true },
     [FT_HELPER_FLDENV] = { .uses_x87_top = true },
     [FT_HELPER_FNSTENV] = { .uses_x87_top = true },
@@ -1805,6 +1868,9 @@ static bool latx_fast_translate_sample_for_bench_impl(CPUArchState *env,
     }
 
     stage_start = detail_stats ? ft_bench_now_ns() : 0;
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && defined(HAMT_HAS_DMW_DA)
+    ft_requires_da_helper = false;
+#endif
 #ifndef QUICKTRANS_LATU
     ft_code_space_activate(space);
 #endif
@@ -1844,6 +1910,11 @@ static bool latx_fast_translate_sample_for_bench_impl(CPUArchState *env,
     stage_start = detail_stats ? ft_bench_now_ns() : 0;
     insn_emitted = emit_template_fields(fields, tb, fields->address,
                                         code + emitted);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && defined(HAMT_HAS_DMW_DA)
+    if (ft_requires_da_helper) {
+        return false;
+    }
+#endif
     if (!insn_emitted && !ft_emit_zero_code_allowed(fields)) {
         return false;
     }
@@ -2254,13 +2325,27 @@ static FastTemplateEflagMasks ft_template_eflag_masks(
         break;
     }
 
+#ifndef CONFIG_SOFTMMU
     if (fields->kind == FT_SHIFT_RM_CL ||
         fields->kind == FT_SHLD_RM_R_CL ||
         fields->kind == FT_SHRD_RM_R_CL) {
         masks.use |= masks.def;
     }
+#endif
 
     return masks;
+}
+
+/* CL can mask to zero at runtime, leaving incoming flags intact. */
+static bool ft_cl_shift_preserves_flags(const FastTemplateFields *fields)
+{
+#ifdef CONFIG_SOFTMMU
+    return fields->kind == FT_SHIFT_RM_CL ||
+           fields->kind == FT_SHLD_RM_R_CL ||
+           fields->kind == FT_SHRD_RM_R_CL;
+#else
+    return false;
+#endif
 }
 
 /* Match the legacy option_instptn bit assignment (INSTPTN_OPC_* >> 4). */
@@ -2371,6 +2456,93 @@ enum {
 
 #include "analyze-gpr-high.inc.c"
 
+#ifdef CONFIG_SOFTMMU
+static bool ft_insn_may_fault(const FastTemplateFields *fields)
+{
+    if (fields->id == dt_X86_INS_DIV || fields->id == dt_X86_INS_IDIV) {
+        return true;
+    }
+    switch (fields->kind) {
+    case FT_LEA_R64_M:
+    case FT_LEA_R32_M:
+    case FT_LEA_R16_M:
+    case FT_NOP_MULTI:
+    case FT_PREFETCH:
+    case FT_PREFETCHW:
+    case FT_PREFETCHT0:
+    case FT_PREFETCHNTA:
+    case FT_PREFETCHT1:
+    case FT_PREFETCHT2:
+    case FT_CLDEMOTE:
+    case FT_BNDMOV:
+    case FT_ENDBR64:
+    case FT_ENDBR32:
+        return false;
+    case FT_MOV_ACC_MOFFS:
+    case FT_MOV_MOFFS_ACC:
+    case FT_XLATB:
+    case FT_PUSH_IMM32:
+    case FT_PUSH_IMM16:
+    case FT_PUSH_IMM8:
+    case FT_POP_R64:
+    case FT_PUSH_R64:
+    case FT_POP_R16:
+    case FT_PUSH_R16:
+    case FT_PUSH_RM64:
+    case FT_POP_RM64:
+    case FT_PUSH_RM16:
+    case FT_POP_RM16:
+    case FT_PUSH_SEG64:
+    case FT_POP_SEG64:
+    case FT_PUSH_SEG16:
+    case FT_POP_SEG16:
+    case FT_RET:
+    case FT_RET_IMM16:
+    case FT_LEAVE:
+    case FT_ENTER_ZERO_LEVEL1:
+    case FT_ENTER:
+    case FT_ENTER16:
+    case FT_CALL_REL32:
+    case FT_CALL_RM64:
+    case FT_PUSHFQ:
+    case FT_POPFQ:
+    case FT_PUSHA:
+    case FT_POPA:
+    case FT_STRING:
+    case FT_STRING_IO:
+    case FT_RDMSR:
+    case FT_WRMSR:
+    case FT_RDPMC:
+    case FT_INVLPG:
+    case FT_LGDT:
+    case FT_LIDT:
+    case FT_SGDT:
+    case FT_SIDT:
+    case FT_LLDT:
+    case FT_LTR:
+    case FT_SLDT:
+    case FT_STR:
+    case FT_SMSW:
+    case FT_CLTS:
+    case FT_CLAC:
+    case FT_STAC:
+    case FT_INVD:
+    case FT_WBINVD:
+    case FT_RSM:
+    case FT_SWAPGS:
+    case FT_LFS:
+    case FT_LGS:
+    case FT_LSS:
+    case FT_IO:
+    case FT_XSETBV:
+        return true;
+    default:
+        break;
+    }
+    return fields->modrm >= 0 && fields->modrm_mod != 3;
+}
+#endif
+
 static uint8_t ft_analyze_tb_flags(FastTemplateFields *fields,
                                    const FastTemplateRuntimeInfo **meta,
                                    int count, unsigned int candidates,
@@ -2379,7 +2551,7 @@ static uint8_t ft_analyze_tb_flags(FastTemplateFields *fields,
 {
     uint8_t pending = FT_EFLAGS_ALL;
     bool trace_opt = ft_primary_trace_opt_enabled();
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
     uint32_t need_hi = FT_GPR_HIGH_ALL;
 #else
     (void)analyze_gpr_high;
@@ -2456,6 +2628,8 @@ static uint8_t ft_analyze_tb_flags(FastTemplateFields *fields,
         /* Pattern marking above must finish before deriving GPR demands. */
         ft_analyze_gpr_high_step(&fields[i], meta[i], &need_hi,
                                  analyze_gpr_high);
+#elif defined(CONFIG_SOFTMMU)
+        ft_analyze_gpr_high_step(&fields[i], meta[i], &need_hi, analyze_gpr_high);
 #else
         fields[i].omit_zext32 = false;
 #endif
@@ -2506,10 +2680,16 @@ static uint8_t ft_analyze_tb_flags(FastTemplateFields *fields,
                     fields[i].skip_flags, fields[i].omit_zext32,
                     fields[i].scalar_direct_dst);
         }
-        pending &= ~masks.def;
+        if (!ft_cl_shift_preserves_flags(&fields[i])) {
+            pending &= ~masks.def;
+        }
         pending |= masks.use;
 #ifdef CONFIG_SOFTMMU
-        if (fields[i].pattern_inputs == FT_PATTERN_FLAGS) pending |= FT_EFLAGS_ALL;
+        /* A fault exposes the flags from before the instruction. */
+        if (fields[i].pattern_inputs == FT_PATTERN_FLAGS ||
+            ft_insn_may_fault(&fields[i])) {
+            pending |= FT_EFLAGS_ALL;
+        }
 #endif
     }
     return pending;
@@ -3521,6 +3701,16 @@ static bool ft_primary_trace_enabled(void)
 #endif
 }
 
+/* Check the system TB trace switch only when reporting a miss. */
+static bool ft_primary_report_failure(bool debug_trace)
+{
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    return debug_trace || getenv("LATX_QUICKTRANS_TB_TRACE") != NULL;
+#else
+    return true;
+#endif
+}
+
 static bool ft_primary_trace_opt_enabled(void)
 {
 #ifdef CONFIG_LATX_DEBUG
@@ -3901,7 +4091,9 @@ bool latx_fast_decode_tb_for_tu_explore(CPUArchState *env,
             insn->terminal_exit = meta->terminal_exit;
             insn->uses_x87_top = meta->uses_x87_top;
             tu_meta->eflag_use |= masks.use & ~tu_meta->eflag_def;
-            tu_meta->eflag_def |= masks.def;
+            if (!ft_cl_shift_preserves_flags(&fields_buf[icount])) {
+                tu_meta->eflag_def |= masks.def;
+            }
         }
         tb->icount = icount + 1;
         tb->size = fields->address + fields->size - start_pc;
@@ -3968,7 +4160,9 @@ uint8_t latx_fast_analyze_tu_tb_flags(FastTranslatorTuTbMeta *tu_meta,
                     fields->direct_cmp_rhs_gpr, insn->eflag_use,
                     insn->eflag_def, pending, live_def, fields->skip_flags);
         }
-        pending &= ~insn->eflag_def;
+        if (!ft_cl_shift_preserves_flags(fields)) {
+            pending &= ~insn->eflag_def;
+        }
         pending |= insn->eflag_use;
     }
     tu_meta->eflag_in = pending;
@@ -4008,6 +4202,9 @@ bool latx_fast_translate_tu_tb_cached(CPUArchState *env,
         FastTemplateFields *fields = &insn->fields;
         int insn_emitted;
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && defined(HAMT_HAS_DMW_DA)
+        ft_requires_da_helper = false;
+#endif
         /* TU metadata may outlive the CPU thread state used to decode it. */
         fields->atomic_no_barrier = false;
         fields->omit_zext32 = false;
@@ -4050,6 +4247,11 @@ bool latx_fast_translate_tu_tb_cached(CPUArchState *env,
         }
         insn_emitted = emit_template_fields(fields, tb, fields->address,
                                             code + emitted);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && defined(HAMT_HAS_DMW_DA)
+        if (ft_requires_da_helper) {
+            return false;
+        }
+#endif
         if (!insn_emitted && !ft_emit_zero_code_allowed(fields)) {
             fprintf(stderr,
                     "[FT] tu-cached emit-fail index=%d pc=0x%lx id=%d "

@@ -973,8 +973,11 @@ static bool ft_emit_x87_fx_fallback(uint32_t **out,
     int offset = ft_mem_access_offset(fields, addr);
     if (!ft_fits_simm12(offset)) { *out = start; return false; }
     FT_LA_ADDI_D_EMIT(out, la_a2, addr, offset);
-    bool context = ft_emit_default_helper_prologue(out, false);
-    FT_LA_OR_EMIT(out, la_a1, la_a2, la_zero);
+    ft_emit_store_env(out, la_a2, offsetof(CPUX86State, tmparea[0]),
+                      FT_LA_OPCODE_ST_D);
+    bool context = ft_emit_default_helper_prologue(out, true);
+    ft_emit_load_env(out, la_a1, offsetof(CPUX86State, tmparea[0]),
+                     FT_LA_OPCODE_LD_D);
     if (!restore) {
         ft_emit_load_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_LD_WU);
         ft_emit_mxcsr_flags_from_fcsr(out, la_t1);
@@ -989,7 +992,13 @@ static bool ft_emit_x87_fx_fallback(uint32_t **out,
         ft_emit_load_env(out, la_t1, mxcsr_offset, FT_LA_OPCODE_LD_WU);
         ft_emit_lats_softfpu_mxcsr(out, la_t1);
     }
-    ft_emit_default_helper_epilogue(out, context, false);
+    ft_emit_default_helper_epilogue(out, context, true);
+#ifdef CONFIG_LATX_OPT_NOFP
+    if (restore) {
+        ft_emit_store_env(out, la_zero, lsenv_offset_of_nofp(lsenv),
+                          FT_LA_OPCODE_ST_W);
+    }
+#endif
     return true;
 }
 #endif
@@ -1322,13 +1331,16 @@ static bool ft_emit_x87_environment_fallback(uint32_t **out,
     }
     int offset = ft_mem_access_offset(fields, addr);
     if (!ft_fits_simm12(offset)) { *out = start; return false; }
-    FT_LA_ADDI_D_EMIT(out, la_a2, addr, offset);
+    FT_LA_ADDI_D_EMIT(out, la_t0, addr, offset);
+    ft_emit_store_env(out, la_t0, offsetof(CPUX86State, tmparea[0]),
+                      FT_LA_OPCODE_ST_D);
     bool context = ft_emit_default_helper_prologue(out, false);
-    FT_LA_OR_EMIT(out, la_a1, la_a2, la_zero);
+    ft_emit_load_env(out, la_a1, offsetof(CPUX86State, tmparea[0]),
+                     FT_LA_OPCODE_LD_D);
     ft_emit_cpu_env_ptr(out, la_a0);
     FT_LA_ADDI_D_EMIT(out, la_a2, la_zero, data32);
-    ft_emit_default_helper_call(out, helper,
-                                (1u << 0) | (1u << 1), context);
+    /* a1 is a guest virtual address, not a host pointer. */
+    ft_emit_default_helper_call(out, helper, 1u << 0, context);
     ft_emit_default_helper_epilogue(out, context, false);
     return true;
 }
@@ -2777,12 +2789,15 @@ static bool ft_emit_x87_compare_fallback(uint32_t **out,
                                                     f->kind == FT_X87_FCOM_M64)) {
             return false;
         }
-        FT_LA_MOVFR2GR_D_EMIT(out, la_a2, ft_vscratch + 1);
+        FT_LA_MOVFR2GR_D_EMIT(out, la_t0, ft_vscratch + 1);
+        ft_emit_store_env(out, la_t0, offsetof(CPUX86State, tmparea[0]),
+                          FT_LA_OPCODE_ST_D);
     }
     bool context = ft_emit_nofp_helper_prologue(out);
     ft_emit_cpu_env_ptr(out, la_a0);
     if (memory) {
-        FT_LA_OR_EMIT(out, la_a1, la_a2, la_zero);
+        ft_emit_load_env(out, la_a1, offsetof(CPUX86State, tmparea[0]),
+                         FT_LA_OPCODE_LD_D);
         helper = integer ? (void *)ft_x87_helper_compare_int_fast :
                  f->kind == FT_X87_FCOM_M64 ? (void *)ft_x87_helper_compare_m64_fast :
                                              (void *)ft_x87_helper_compare_m32_fast;
@@ -2858,9 +2873,16 @@ static bool ft_emit_x87_integer_fallback(uint32_t **out,
     default: return false;
     }
     uint32_t *start = *out;
-    if (!width) FT_LA_MOVFR2GR_D_EMIT(out, la_a2, ft_vscratch + 1);
+    if (!width) {
+        FT_LA_MOVFR2GR_D_EMIT(out, la_t0, ft_vscratch + 1);
+        ft_emit_store_env(out, la_t0, offsetof(CPUX86State, tmparea[0]),
+                          FT_LA_OPCODE_ST_D);
+    }
     bool context = ft_emit_nofp_helper_prologue(out);
-    if (!width) FT_LA_OR_EMIT(out, la_a1, la_a2, la_zero);
+    if (!width) {
+        ft_emit_load_env(out, la_a1, offsetof(CPUX86State, tmparea[0]),
+                         FT_LA_OPCODE_LD_D);
+    }
     ft_emit_cpu_env_ptr(out, la_a0);
     ft_emit_default_helper_call(out, helper, 1u << 0, context);
     ft_emit_nofp_helper_epilogue(out, context);

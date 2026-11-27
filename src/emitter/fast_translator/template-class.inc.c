@@ -182,6 +182,12 @@ static int ft_emit_x87_top_load(uint32_t **out);
 static int ft_emit_x87_top_save(uint32_t **out);
 static bool ft_emit_default_helper_prologue(uint32_t **out,
                                             bool helper_uses_fprs);
+static void ft_emit_default_helper_call(uint32_t **out, void *func,
+                                        unsigned pointer_args,
+                                        bool static_context);
+static void ft_emit_default_helper_epilogue(uint32_t **out,
+                                            bool static_context,
+                                            bool helper_uses_fprs);
 static void ft_emit_helper_prologue(uint32_t **out);
 static void ft_emit_helper_epilogue(uint32_t **out);
 #ifndef QUICKTRANS_LATU
@@ -189,9 +195,6 @@ static bool ft_emit_lats_nofp_helper(uint32_t **out, void *func);
 static bool ft_emit_nofp_helper_prologue(uint32_t **out);
 static void ft_emit_nofp_helper_epilogue(uint32_t **out,
                                          bool static_context);
-static void ft_emit_default_helper_call(uint32_t **out, void *func,
-                                        uint32_t pointer_args,
-                                        bool static_context);
 static bool ft_io_needs_permission_check(const TranslationBlock *tb);
 static void ft_emit_io_port_arg(uint32_t **out,
                                 const FastTemplateFields *fields);

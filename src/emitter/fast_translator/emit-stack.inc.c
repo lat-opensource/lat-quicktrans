@@ -49,7 +49,7 @@ static void ft_helper_popa(CPUArchState *env, int width)
 }
 #endif
 
-#ifdef QUICKTRANS_LATU
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
 static bool ft_emit_latu_pop_addr(uint32_t **out,
                                   const FastTemplateFields *fields,
                                   target_ulong pc, int bytes,
@@ -92,6 +92,9 @@ static bool ft_emit_latu_pop_addr(uint32_t **out,
     return true;
 }
 
+#endif
+
+#ifdef QUICKTRANS_LATU
 static void ft_emit_latu_pop_sp(uint32_t **out)
 {
     /* Read from old RSP, increment the full pointer, then replace low 16 bits. */
@@ -104,71 +107,6 @@ static void ft_emit_latu_pop_sp(uint32_t **out)
 static int ft_emit_push_pop_template(const FastTemplateFields *fields, TranslationBlock *tb, target_ulong pc, uint32_t *code)
 {
     uint32_t *out = code;
-
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
-    /* Keep architectural frame registers intact until every access succeeds.
-     * A signal restarts the whole x86 instruction, not an internal push. */
-    if (fields->kind == FT_ENTER || fields->kind == FT_ENTER16 ||
-        fields->kind == FT_ENTER_ZERO_LEVEL1) {
-        bool word = fields->kind == FT_ENTER16;
-        int step = word ? 2 : 8;
-        unsigned level = ((unsigned)fields->imm >> 16) & 31;
-        int total = step * (level ? level + 1 : 1) + (fields->imm & 0xffff);
-        int sp = ft_gpr(rsp_index), bp = ft_gpr(rbp_index);
-        if (word) {
-            FT_LA_ST_H_EMIT(&out, bp, sp, -step);
-        } else {
-            FT_LA_ST_D_EMIT(&out, bp, sp, -step);
-        }
-        FT_LA_ADDI_D_EMIT(&out, (!word && !level) ? bp : la_t1, sp, -step);
-        for (unsigned i = 1; i < level; ++i) {
-            if (word) {
-                FT_LA_LD_HU_EMIT(&out, la_t3, bp, -(int)(step * i));
-                FT_LA_ST_H_EMIT(&out, la_t3, sp, -(int)(step * (i + 1)));
-            } else {
-                FT_LA_LD_D_EMIT(&out, la_t3, bp, -(int)(step * i));
-                FT_LA_ST_D_EMIT(&out, la_t3, sp, -(int)(step * (i + 1)));
-            }
-        }
-        if (level) {
-            if (word) {
-                FT_LA_ST_H_EMIT(&out, la_t1, sp, -(int)(step * (level + 1)));
-            } else {
-                FT_LA_ST_D_EMIT(&out, la_t1, sp, -(int)(step * (level + 1)));
-            }
-        }
-        if (word) {
-            FT_LA_BSTRINS_D_EMIT(&out, bp, la_t1, 15, 0);
-        } else if (level) {
-            FT_LA_OR_EMIT(&out, bp, la_t1, la_zero);
-        }
-        if (ft_fits_simm12(-total)) {
-            FT_LA_ADDI_D_EMIT(&out, sp, sp, -total);
-        } else {
-            if (!ft_emit_li32(&out, la_t0, total)) {
-                return 0;
-            }
-            FT_LA_SUB_D_EMIT(&out, sp, sp, la_t0);
-        }
-        return out - code;
-    }
-    if (fields->kind == FT_LEAVE && fields->alu_width != 32) {
-        int sp = ft_gpr(rsp_index), bp = ft_gpr(rbp_index);
-        bool word = fields->prefix2 == dt_X86_PREFIX_OPSIZE;
-        if (word) {
-            FT_LA_LD_HU_EMIT(&out, la_t0, bp, 0);
-        } else {
-            FT_LA_LD_D_EMIT(&out, la_t0, bp, 0);
-        }
-        FT_LA_ADDI_D_EMIT(&out, sp, bp, word ? 2 : 8);
-        if (word) {
-            FT_LA_BSTRINS_D_EMIT(&out, bp, la_t0, 15, 0);
-        } else {
-            FT_LA_OR_EMIT(&out, bp, la_t0, la_zero);
-        }
-        return out - code;
-    }
-#endif
 
     switch (fields->kind) {
     case FT_PUSHA:
@@ -365,7 +303,7 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
             return (out - code);
         }
 
-#ifdef QUICKTRANS_LATU
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
         int pop_offset;
         if (!ft_emit_latu_pop_addr(&out, fields, pc, bytes, &addr, &pop_offset)) {
 #else
@@ -374,7 +312,7 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
             return 0;
         }
         {
-#ifdef QUICKTRANS_LATU
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
             int offset = pop_offset;
 #else
             int base;
@@ -444,7 +382,7 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
             return (out - code);
         }
 
-#ifdef QUICKTRANS_LATU
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
         int pop_offset;
         if (!ft_emit_latu_pop_addr(&out, fields, pc, 2, &addr, &pop_offset)) {
 #else
@@ -453,7 +391,7 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
             return 0;
         }
         {
-#ifdef QUICKTRANS_LATU
+#if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
             int offset = pop_offset;
 #else
             int base;
@@ -505,7 +443,6 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
         int bytes = fields->kind == FT_POP_SEG16 ? 2 : 8;
 #ifndef QUICKTRANS_LATU
         bool static_context;
-        bool use_static_context;
 #endif
 
         if (fields->reg != fs_index && fields->reg != gs_index) {
@@ -513,21 +450,21 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
         }
 #ifndef QUICKTRANS_LATU
         /* Read the guest stack before the static prologue leaves guest ASID. */
-        use_static_context = scs_enabled();
-        FT_LA_LD_HU_EMIT(&out,
-                         use_static_context ? la_a2 : la_a3,
-                         ft_gpr(rsp_index), 0);
+        FT_LA_LD_HU_EMIT(&out, la_t0, ft_gpr(rsp_index), 0);
+        ft_emit_store_env(&out, la_t0, offsetof(CPUX86State, tmparea[0]),
+                          FT_LA_OPCODE_ST_D);
+        ft_emit_li64(&out, la_t0, pc);
+        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
+                          FT_LA_OPCODE_ST_D);
         static_context = ft_emit_nofp_helper_prologue(&out);
-        lsassert(static_context == use_static_context);
 #else
         ft_emit_helper_prologue(&out);
 #endif
         ft_emit_cpu_env_ptr(&out, la_a0);
         FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, fields->reg);
 #ifndef QUICKTRANS_LATU
-        if (!static_context) {
-            FT_LA_OR_EMIT(&out, la_a2, la_a3, la_zero);
-        }
+        ft_emit_load_env(&out, la_a2, offsetof(CPUX86State, tmparea[0]),
+                         FT_LA_OPCODE_LD_D);
 #else
         FT_LA_LD_HU_EMIT(&out, la_a2, ft_gpr(rsp_index), 0);
 #endif
@@ -545,109 +482,69 @@ static int ft_emit_push_pop_template(const FastTemplateFields *fields, Translati
     }
     case FT_LEAVE:
         if (fields->alu_width == 32) {
-            FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rsp_index),
-                                  ft_gpr(rbp_index), 31, 0);
-            FT_LA_LD_WU_EMIT(&out, ft_gpr(rbp_index), ft_gpr(rsp_index), 0);
-            FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
-                              ft_gpr(rsp_index), 4);
-            FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(rsp_index),
-                                  ft_gpr(rsp_index), 31, 0);
+            int bp = ft_gpr(rbp_index), sp = ft_gpr(rsp_index);
+
+            FT_LA_BSTRPICK_D_EMIT(&out, la_t0, bp, 31, 0);
+            FT_LA_LD_WU_EMIT(&out, bp, la_t0, 0);
+            FT_LA_ADDI_D_EMIT(&out, sp, la_t0, 4);
+            FT_LA_BSTRPICK_D_EMIT(&out, sp, sp, 31, 0);
             break;
         }
+        /* A fault reading the saved frame pointer must leave RSP unchanged. */
         if (fields->prefix2 == dt_X86_PREFIX_OPSIZE) {
-            FT_LA_OR_EMIT(&out, ft_gpr(rsp_index), ft_gpr(rbp_index),
-                          la_zero);
-            FT_LA_LD_HU_EMIT(&out, la_t0, ft_gpr(rsp_index), 0);
+            FT_LA_LD_HU_EMIT(&out, la_t0, ft_gpr(rbp_index), 0);
+            FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index), ft_gpr(rbp_index), 2);
             FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(rbp_index), la_t0, 15, 0);
-            FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
-                              ft_gpr(rsp_index), 2);
-            break;
+        } else {
+            FT_LA_LD_D_EMIT(&out, la_t0, ft_gpr(rbp_index), 0);
+            FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index), ft_gpr(rbp_index), 8);
+            FT_LA_OR_EMIT(&out, ft_gpr(rbp_index), la_t0, la_zero);
         }
-        FT_LA_OR_EMIT(&out, ft_gpr(rsp_index), ft_gpr(rbp_index), la_zero);
-        FT_LA_LD_D_EMIT(&out, ft_gpr(rbp_index), ft_gpr(rsp_index), 0);
-        FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
-                          ft_gpr(rsp_index), 8);
         break;
     case FT_ENTER_ZERO_LEVEL1:
-        FT_LA_ST_D_EMIT(&out, ft_gpr(rbp_index), ft_gpr(rsp_index), -8);
-        FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
-                          ft_gpr(rsp_index), -8);
-        FT_LA_OR_EMIT(&out, ft_gpr(rbp_index), ft_gpr(rsp_index), la_zero);
-        FT_LA_ST_D_EMIT(&out, ft_gpr(rbp_index), ft_gpr(rsp_index), -8);
-        FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
-                          ft_gpr(rsp_index), -8);
-        break;
     case FT_ENTER:
     case FT_ENTER16:
     {
-        bool is_16 = fields->kind == FT_ENTER16;
-        int step = is_16 ? 2 : 8;
-        unsigned int allocation = fields->imm & 0xffff;
-        unsigned int nesting_level = (unsigned int)fields->imm >> 16;
-        unsigned int i;
-
-        if (is_16) {
-            FT_LA_ST_H_EMIT(&out, ft_gpr(rbp_index), ft_gpr(rsp_index),
-                            -step);
+        /* A fault restarts ENTER with the original frame and stack pointers. */
+        bool word = fields->kind == FT_ENTER16;
+        int step = word ? 2 : 8;
+        unsigned level = ((unsigned)fields->imm >> 16) & 31;
+        int total = step * (level ? level + 1 : 1) + (fields->imm & 0xffff);
+        int sp = ft_gpr(rsp_index), bp = ft_gpr(rbp_index);
+        if (word) {
+            FT_LA_ST_H_EMIT(&out, bp, sp, -step);
         } else {
-            FT_LA_ST_D_EMIT(&out, ft_gpr(rbp_index), ft_gpr(rsp_index),
-                            -step);
+            FT_LA_ST_D_EMIT(&out, bp, sp, -step);
         }
-        FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
-                          ft_gpr(rsp_index), -step);
-
-        if (nesting_level) {
-            FT_LA_OR_EMIT(&out, la_t1, ft_gpr(rsp_index), la_zero);
-            for (i = 1; i < nesting_level; i++) {
-                int frame_addr = la_t2;
-                int frame_offset = 0;
-
-#ifdef QUICKTRANS_LATU
-                if (!is_16) {
-                    /* Nesting is masked to five bits: -8*i fits simm12. */
-                    frame_addr = ft_gpr(rbp_index);
-                    frame_offset = -(int)(step * i);
-                } else
-#endif
-                {
-                    FT_LA_ADDI_D_EMIT(&out, la_t2, ft_gpr(rbp_index),
-                                      -(int)(step * i));
-                }
-                if (is_16) {
-                    FT_LA_LD_HU_EMIT(&out, la_t3, frame_addr, frame_offset);
-                    FT_LA_ST_H_EMIT(&out, la_t3, ft_gpr(rsp_index),
-                                    -step);
-                } else {
-                    FT_LA_LD_D_EMIT(&out, la_t3, frame_addr, frame_offset);
-                    FT_LA_ST_D_EMIT(&out, la_t3, ft_gpr(rsp_index),
-                                    -step);
-                }
-                FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
-                                  ft_gpr(rsp_index), -step);
-            }
-            if (is_16) {
-                FT_LA_ST_H_EMIT(&out, la_t1, ft_gpr(rsp_index), -step);
+        FT_LA_ADDI_D_EMIT(&out, (!word && !level) ? bp : la_t1, sp, -step);
+        for (unsigned i = 1; i < level; ++i) {
+            if (word) {
+                FT_LA_LD_HU_EMIT(&out, la_t3, bp, -(int)(step * i));
+                FT_LA_ST_H_EMIT(&out, la_t3, sp, -(int)(step * (i + 1)));
             } else {
-                FT_LA_ST_D_EMIT(&out, la_t1, ft_gpr(rsp_index), -step);
+                FT_LA_LD_D_EMIT(&out, la_t3, bp, -(int)(step * i));
+                FT_LA_ST_D_EMIT(&out, la_t3, sp, -(int)(step * (i + 1)));
             }
-            FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
-                              ft_gpr(rsp_index), -step);
-            FT_LA_OR_EMIT(&out, ft_gpr(rbp_index), la_t1, la_zero);
-        } else {
-            FT_LA_OR_EMIT(&out, ft_gpr(rbp_index), ft_gpr(rsp_index),
-                          la_zero);
         }
-
-        if (allocation) {
-            if (ft_fits_simm12(-(int)allocation)) {
-                FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
-                                  ft_gpr(rsp_index), -(int)allocation);
-            } else if (!ft_emit_li32(&out, la_t0, allocation)) {
+        if (level) {
+            if (word) {
+                FT_LA_ST_H_EMIT(&out, la_t1, sp, -(int)(step * (level + 1)));
+            } else {
+                FT_LA_ST_D_EMIT(&out, la_t1, sp, -(int)(step * (level + 1)));
+            }
+        }
+        if (word) {
+            FT_LA_BSTRINS_D_EMIT(&out, bp, la_t1, 15, 0);
+        } else if (level) {
+            FT_LA_OR_EMIT(&out, bp, la_t1, la_zero);
+        }
+        if (ft_fits_simm12(-total)) {
+            FT_LA_ADDI_D_EMIT(&out, sp, sp, -total);
+        } else {
+            if (!ft_emit_li32(&out, la_t0, total)) {
                 return 0;
-            } else {
-                FT_LA_SUB_D_EMIT(&out, ft_gpr(rsp_index),
-                                 ft_gpr(rsp_index), la_t0);
             }
+            FT_LA_SUB_D_EMIT(&out, sp, sp, la_t0);
         }
         break;
     }

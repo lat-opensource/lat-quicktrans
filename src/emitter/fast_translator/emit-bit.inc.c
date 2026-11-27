@@ -1065,9 +1065,6 @@ static int ft_emit_btx_imm_template(const FastTemplateFields *fields, Translatio
             FT_LA_SRLI_W_EMIT(&out, la_t1, la_t2, bit);
         }
         FT_LA_ANDI_EMIT(&out, la_t1, la_t1, 1);
-        if (!fields->skip_flags) {
-            FT_LA_X86MTFLAG_EMIT(&out, la_t1, 0x1);
-        }
         if (ext >= 5) {
             ft_emit_li64(&out, la_t0, 1ull << bit);
             if (ext == 5) {
@@ -1083,6 +1080,9 @@ static int ft_emit_btx_imm_template(const FastTemplateFields *fields, Translatio
                                       width == 16 ? FT_LA_OPCODE_ST_H :
                                                     FT_LA_OPCODE_ST_W,
                                       la_t2, addr, mem_offset));
+        }
+        if (!fields->skip_flags) {
+            FT_LA_X86MTFLAG_EMIT(&out, la_t1, 0x1);
         }
     }
     return (out - code);
@@ -1180,9 +1180,12 @@ static int ft_emit_btx_reg_template(const FastTemplateFields *fields, Translatio
         val_reg = la_t3;
     }
 
-    ft_emit_btx_cf(&out, fields, val_reg, la_t0, width);
+    bool defer_cf = addr >= 0 && ext >= 5 && !fields->skip_flags;
+    if (!defer_cf) {
+        ft_emit_btx_cf(&out, fields, val_reg, la_t0, width);
+    }
     if (ext >= 5) {
-        int modify_reg = val_reg;
+        int modify_reg = defer_cf ? la_t2 : val_reg;
 
         FT_LA_ORI_EMIT(&out, la_t1, la_zero, 1);
         ft_emit_raw(&out,
@@ -1190,11 +1193,11 @@ static int ft_emit_btx_reg_template(const FastTemplateFields *fields, Translatio
                                           FT_LA_OPCODE_SLL_W,
                             la_t2, la_t1, la_t0));
         if (ext == 6) {
-            FT_LA_ANDN_EMIT(&out, modify_reg, modify_reg, la_t2);
+            FT_LA_ANDN_EMIT(&out, modify_reg, val_reg, la_t2);
         } else if (ext == 5) {
-            FT_LA_OR_EMIT(&out, modify_reg, modify_reg, la_t2);
+            FT_LA_OR_EMIT(&out, modify_reg, val_reg, la_t2);
         } else if (ext == 7) {
-            FT_LA_XOR_EMIT(&out, modify_reg, modify_reg, la_t2);
+            FT_LA_XOR_EMIT(&out, modify_reg, val_reg, la_t2);
         }
         if (addr >= 0) {
             ft_emit_raw(&out,
@@ -1202,6 +1205,9 @@ static int ft_emit_btx_reg_template(const FastTemplateFields *fields, Translatio
                                       width == 16 ? FT_LA_OPCODE_ST_H :
                                                     FT_LA_OPCODE_ST_W,
                                       modify_reg, addr, mem_offset));
+            if (defer_cf) {
+                ft_emit_btx_cf(&out, fields, val_reg, la_t0, width);
+            }
         } else if (width == 32) {
             FT_LA_BSTRPICK_D_EMIT(&out, modify_reg, modify_reg, 31, 0);
         }

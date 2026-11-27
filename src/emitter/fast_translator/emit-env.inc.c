@@ -143,8 +143,18 @@ static void ft_emit_host_pointer_args(uint32_t **out, unsigned pointer_args)
 #endif
 }
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && defined(HAMT_HAS_DMW_DA)
+/* Raw calls and stack switches only implement the ASID transition. */
+static __thread bool ft_requires_da_helper;
+#endif
+
 static void ft_emit_host_call_begin(uint32_t **out, unsigned pointer_args)
 {
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU) && defined(HAMT_HAS_DMW_DA)
+    if (hamt_enabled() && hamt_dmw_mode_da()) {
+        ft_requires_da_helper = true;
+    }
+#endif
     ft_emit_host_pointer_args(out, pointer_args);
 #ifdef CONFIG_SOFTMMU
     if (hamt_enabled() && hamt_mode_dmw() && !hamt_disable_asid()) {
@@ -214,10 +224,13 @@ static int ft_emit_x87_top_load(uint32_t **out)
         return 0;
     }
 
-    int env_reg = ft_scratch_avoid3(la_t0, -1, -1);
-
     FT_LA_X86SETTM_EMIT(out);
+#ifdef CONFIG_SOFTMMU
+    int env_reg = la_s0;
+#else
+    int env_reg = ft_scratch_avoid3(la_t0, -1, -1);
     ft_emit_cpu_env_ptr(out, env_reg);
+#endif
     FT_LA_LD_HU_EMIT(out, la_t0, env_reg, top_offset);
     FT_LA_ANDI_EMIT(out, la_t0, la_t0, 7);
 
@@ -274,13 +287,15 @@ static int ft_emit_x87_top_save(uint32_t **out)
 static void ft_emit_store_env(uint32_t **out, int src, int offset,
                               uint32_t store_op)
 {
-    int env_reg = ft_scratch_avoid3(src, -1, -1);
-    int offset_reg = ft_scratch_avoid3(src, env_reg, -1);
+    int env_reg;
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
     /* The LATU ABI keeps CPUX86State in s8 throughout translated code. */
     env_reg = la_s8;
+#elif defined(CONFIG_SOFTMMU)
+    env_reg = la_s0;
 #else
+    env_reg = ft_scratch_avoid3(src, -1, -1);
     ft_emit_cpu_env_ptr(out, env_reg);
 #endif
     if (ft_offset_fits_imm12(offset)) {
@@ -288,6 +303,7 @@ static void ft_emit_store_env(uint32_t **out, int src, int offset,
         return;
     }
 
+    int offset_reg = ft_scratch_avoid3(src, env_reg, -1);
     ft_emit_li64(out, offset_reg, (uint64_t)(int64_t)offset);
     FT_LA_ADD_D_EMIT(out, offset_reg, env_reg, offset_reg);
     ft_emit_raw(out, ft_gpr3_imm12(store_op, src, offset_reg, 0));
@@ -296,13 +312,15 @@ static void ft_emit_store_env(uint32_t **out, int src, int offset,
 static void ft_emit_load_env(uint32_t **out, int dst, int offset,
                              uint32_t load_op)
 {
-    int env_reg = ft_scratch_avoid3(dst, -1, -1);
-    int offset_reg = ft_scratch_avoid3(dst, env_reg, -1);
+    int env_reg;
 
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
     /* The LATU ABI keeps CPUX86State in s8 throughout translated code. */
     env_reg = la_s8;
+#elif defined(CONFIG_SOFTMMU)
+    env_reg = la_s0;
 #else
+    env_reg = ft_scratch_avoid3(dst, -1, -1);
     ft_emit_cpu_env_ptr(out, env_reg);
 #endif
     if (ft_offset_fits_imm12(offset)) {
@@ -310,6 +328,7 @@ static void ft_emit_load_env(uint32_t **out, int dst, int offset,
         return;
     }
 
+    int offset_reg = ft_scratch_avoid3(dst, env_reg, -1);
     ft_emit_li64(out, offset_reg, (uint64_t)(int64_t)offset);
     FT_LA_ADD_D_EMIT(out, offset_reg, env_reg, offset_reg);
     ft_emit_raw(out, ft_gpr3_imm12(load_op, dst, offset_reg, 0));
@@ -334,14 +353,15 @@ static int ft_emit_raise_syscall(uint32_t **out, TranslationBlock *tb,
      * Match latxs_translate_syscall(): helper_syscall mutates architectural
      * state, then execution must return through the system context switch.
      */
-    ft_emit_helper_prologue(out);
     ft_emit_li64(out, la_t0, pc);
     ft_emit_store_env(out, la_t0, lsenv_offset_of_eip(lsenv),
                       FT_LA_OPCODE_ST_D);
+    bool static_context = ft_emit_default_helper_prologue(out, false);
     ft_emit_cpu_env_ptr(out, la_a0);
     FT_LA_ADDI_D_EMIT(out, la_a1, la_zero, next_eip_addend);
-    ft_emit_host_call(out, (void *)helper_syscall, 1u << 0);
-    ft_emit_helper_epilogue(out);
+    ft_emit_default_helper_call(out, (void *)helper_syscall, 1u << 0,
+                                static_context);
+    ft_emit_default_helper_epilogue(out, static_context, false);
     ft_prepare_tu_env_dispatch_exit(tb, 0);
     ft_emit_jump_epilogue(out, ft_context_switch_ret0_target(), la_t0);
 #else

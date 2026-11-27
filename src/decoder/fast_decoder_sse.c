@@ -1617,6 +1617,7 @@ int fd_dispatch_sse(FDState *s, int op, struct la_dt_insn *info)
         info->x86.operands[mem_idx].type = dt_X86_OP_MEM;
         info->x86.operands[mem_idx].size = 8;
         info->x86.operands[mem_idx].mem.segment = dt_X86_REG_INVALID;
+        fd_set_segment_s(s, &info->x86.operands[mem_idx]);
         info->x86.operands[mem_idx].mem.index = dt_X86_REG_INVALID;
         info->x86.operands[mem_idx].mem.scale = 0;
         info->x86.operands[mem_idx].mem.disp = 0;

@@ -76,7 +76,7 @@ def main() -> int:
     retry = re.compile(
         r"#if !defined\(QUICKTRANS_LATU\) && defined\(CONFIG_SOFTMMU\)\s*"
         r"if \(lsenv->tr_data->deadlock_avoidance\) \{\s*"
-        r"return false;\s*}\s*#endif"
+        r"return false;\s*}\s*keep_prefix = true;\s*#endif"
     )
     legacy = retry.sub("", legacy, count=1)
     # Auxiliary search allocation has its own allocator retry, not a miss.

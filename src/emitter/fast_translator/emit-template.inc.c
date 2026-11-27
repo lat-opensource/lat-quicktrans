@@ -2869,6 +2869,11 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
             if (!ft_emit_guest_addr(&out, la_t1, target)) {
                 return 0;
             }
+            if (fields->segment == R_FS || fields->segment == R_GS) {
+                int offset = offsetof(CPUX86State, segs[fields->segment].base);
+                ft_emit_load_env(&out, la_t0, offset, FT_LA_OPCODE_LD_D);
+                FT_LA_ADD_D_EMIT(&out, la_t1, la_t1, la_t0);
+            }
             FT_LA_ORI_EMIT(&out, la_t0, la_zero, fields->imm);
             FT_LA_ST_B_EMIT(&out, la_t0, la_t1, 0);
         } else {
@@ -3282,9 +3287,13 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
 #elif defined(QUICKTRANS_LATU)
         return 0;
 #else
-        return (out - code) +
-               ft_emit_lats_indirect_lookup_exit(tb, &out, la_r21, la_t1,
-                                                 false);
+        {
+            int prefix_words = out - code;
+
+            return prefix_words +
+                   ft_emit_lats_indirect_lookup_exit(tb, &out, la_r21, la_t1,
+                                                     false);
+        }
 #endif
     }
     case FT_JMP_REL32:
@@ -3311,9 +3320,13 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
 #elif defined(QUICKTRANS_LATU)
         return 0;
 #else
-        return (out - code) +
-               ft_emit_lats_indirect_lookup_exit(tb, &out, la_r21, la_t1,
-                                                 false);
+        {
+            int prefix_words = out - code;
+
+            return prefix_words +
+                   ft_emit_lats_indirect_lookup_exit(tb, &out, la_r21, la_t1,
+                                                     false);
+        }
 #endif
     }
     case FT_RET_IMM16:
@@ -3348,15 +3361,27 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
         return 0;
 #else
         FT_LA_LD_D_EMIT(&out, la_t1, ft_gpr(rsp_index), 0);
-        FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
-                               ft_gpr(rsp_index), 8 + fields->imm);
+        if (ft_fits_simm12(8 + fields->imm)) {
+            FT_LA_ADDI_D_EMIT(&out, ft_gpr(rsp_index),
+                              ft_gpr(rsp_index), 8 + fields->imm);
+        } else {
+            if (!ft_emit_li32(&out, la_t2, 8 + fields->imm)) {
+                return 0;
+            }
+            FT_LA_ADD_D_EMIT(&out, ft_gpr(rsp_index),
+                             ft_gpr(rsp_index), la_t2);
+        }
         ft_prepare_ret_indirect_goto(tb, code);
 #ifndef QUICKTRANS_LATU
         ft_emit_lats_soft_ras_pop(tb, &out, la_t1);
 #endif
-        return (out - code) +
-               ft_emit_lats_indirect_lookup_exit(tb, &out, la_t1, la_t2,
-                                                 true);
+        {
+            int prefix_words = out - code;
+
+            return prefix_words +
+                   ft_emit_lats_indirect_lookup_exit(tb, &out, la_t1, la_t2,
+                                                     true);
+        }
 #endif
     case FT_RET:
 #if defined(QUICKTRANS_LATU) && !defined(QUICKTRANS_LATU_MINIMAL_HOST)
@@ -3378,9 +3403,13 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
 #ifndef QUICKTRANS_LATU
         ft_emit_lats_soft_ras_pop(tb, &out, la_t1);
 #endif
-        return (out - code) +
-               ft_emit_lats_indirect_lookup_exit(tb, &out, la_t1, la_t2,
-                                                 true);
+        {
+            int prefix_words = out - code;
+
+            return prefix_words +
+                   ft_emit_lats_indirect_lookup_exit(tb, &out, la_t1, la_t2,
+                                                     true);
+        }
 #endif
     case FT_MOVQ_XMM_RM64:
     {
@@ -5128,6 +5157,15 @@ simd_bin_done:
         break;
     }
     case FT_STOSQ_REP:
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (tb && (tb->flags & HF_CS64_MASK) && !fields->addr32) {
+            FastTemplateFields stosq = *fields;
+
+            stosq.id = dt_X86_INS_STOSQ;
+            stosq.prefix0 = dt_X86_PREFIX_REP;
+            return ft_emit_string_template(&stosq, tb, pc, code);
+        }
+#endif
         FT_LA_BEQ_EMIT(&out, ft_gpr(rcx_index), la_zero, 5);
         FT_LA_ST_D_EMIT(&out, ft_gpr(rax_index),
                                ft_gpr(rdi_index), 0);

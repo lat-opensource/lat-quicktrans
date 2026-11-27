@@ -217,6 +217,116 @@ static int ft_emit_tu_indirect_dispatch_exit(TranslationBlock *tb,
                                              uint32_t **out, int target_reg,
                                              int scratch_reg);
 
+#if defined(CONFIG_SOFTMMU) && defined(QUICKTRANS_LATS_SPLIT_TB_ABI)
+static ADDR ft_lats_cp_check_target(TranslationBlock *tb, int succ_id,
+                                    bool check2page, bool check_interrupt)
+{
+#define FT_CP_OFF_NORM(n, page, mmu) { \
+    offsetof(latx_sc_table_t, cp_check_##n##_##page##_##mmu), \
+    offsetof(latx_sc_table_t, cp_check_##n##_##page##_##mmu##_intcheck), \
+}
+#define FT_CP_OFF_PTW(n, page, mmu) { \
+    offsetof(latx_sc_table_t, cp_check_ptw_##n##_##page##_##mmu), \
+    offsetof(latx_sc_table_t, cp_check_ptw_##n##_##page##_##mmu##_intcheck), \
+}
+#define FT_CP_OFF_PAGE(page, mmu) { \
+    { FT_CP_OFF_NORM(n0, page, mmu), FT_CP_OFF_NORM(n1, page, mmu) }, \
+    { FT_CP_OFF_PTW(n0, page, mmu),  FT_CP_OFF_PTW(n1, page, mmu) }, \
+}
+    static const uint16_t cp_off[2][2][2][2][2] = {
+        { FT_CP_OFF_PAGE(p0, mmu_knosmap), FT_CP_OFF_PAGE(p01, mmu_knosmap) },
+        { FT_CP_OFF_PAGE(p0, mmu_user),    FT_CP_OFF_PAGE(p01, mmu_user) },
+    };
+#undef FT_CP_OFF_PAGE
+#undef FT_CP_OFF_PTW
+#undef FT_CP_OFF_NORM
+
+    CPUState *cpu = current_cpu;
+    CPUArchState *env = cpu ? cpu->env_ptr : NULL;
+    int mtcc_id = env ? curr_mtcc(env) : 0;
+    int cpl3 = (tb->flags & HF_CPL_MASK) == 3 ? 1 : 0;
+    int canptw = ((tb->flags & HF_HAMT_EN_MASK) && option_fast_itlb_ptw) ? 1 : 0;
+    uint16_t field_off = cp_off[cpl3][check2page ? 1 : 0][canptw]
+                               [succ_id ? 1 : 0][check_interrupt ? 1 : 0];
+    ADDR base = *(const uint64_t *)((const uint8_t *)&latx_sc_table[mtcc_id] +
+                                    field_off);
+
+    return base + lsenv->tr_data->tcg_region_offset[mtcc_id];
+}
+
+/* The shared mapping check takes the source TB in a6 and the
+ * destination's fast-iTLB entry in a0. A mismatch goes to the dispatcher. */
+static void ft_emit_lats_page_check(TranslationBlock *tb, uint32_t **out,
+                                    int succ_id, target_ulong target,
+                                    bool check_two, bool check_interrupt)
+{
+    bool inline_p0 = !check_two && option_link_opt && cp_inline_p0();
+    /* As in the legacy p0 check, a pending IRQ forces a tag mismatch. */
+    bool merged = check_interrupt && cp_inline_p0_merged_check() &&
+                  !(tb->cflags & CF_USE_ICOUNT);
+    FastBranchLabel hit = { 0 }, slow = { 0 };
+    FastBranchFixup hit_branch, pending_branch;
+
+    if (inline_p0 && check_interrupt) {
+        int pending = (int)offsetof(X86CPU, neg.icount_decr.u32) -
+                      (int)offsetof(X86CPU, env);
+        ft_emit_load_env(out, la_a3, pending, FT_LA_OPCODE_LD_W);
+    }
+    int slot = FAST_ITLB_INDEX(target) * sizeof(fast_itlb_entry_t);
+    if (option_pcid_cache) {
+        int root = (tb->flags & HF_CPL_MASK) ? offsetof(CPUX86State, pcid_itlb_user) :
+                                              offsetof(CPUX86State, pcid_itlb_kernel);
+        ft_emit_load_env(out, la_a0, root,
+                         FT_LA_OPCODE_LD_D);
+        FT_LA_LDPTR_D_EMIT(out, la_a0, la_a0, slot >> 2);
+    } else {
+        int bank = (tb->flags & HF_CPL_MASK) ? offsetof(ArchCPU, neg.itlb_user) :
+                                              offsetof(ArchCPU, neg.itlb_knosmap);
+        int offset = bank -
+                     (int)offsetof(ArchCPU, env) + slot;
+        if (ft_la_fits_simm(offset >> 2, 14)) {
+            FT_LA_LDPTR_D_EMIT(out, la_a0, la_s0, offset >> 2);
+        } else {
+            ft_emit_li64(out, la_a1, (uint64_t)(int64_t)offset);
+            FT_LA_LDX_D_EMIT(out, la_a0, la_s0, la_a1);
+        }
+    }
+
+    if (inline_p0) {
+        /* Keep a6 in the linker's format for both the hit and slow exits. */
+        FT_LA_OR_EMIT(out, la_a2, la_a6, la_zero);
+        if (split_tb_base_ok()) {
+            FT_LA_LU32I_D_EMIT(out, la_a2, SPLIT_TB_BASE >> 32);
+        }
+        if (hamt_enabled() && hamt_mode_dmw()) {
+            FT_LA_LU52I_D_EMIT(out, la_a2, la_a2, -0x700);
+        }
+        FT_LA_LD_D_EMIT(out, la_a2, la_a2,
+                        TB_NEXT_DATA_OFF(page_addr_cache[0], succ_id));
+        if (merged) {
+            FT_LA_OR_EMIT(out, la_a2, la_a2, la_a3);
+        } else if (check_interrupt) {
+            ft_emit_branch_placeholder(out, &pending_branch, FT_BRANCH_BLT,
+                                       la_a3, la_zero, &slow);
+        }
+        ft_emit_branch_placeholder(out, &hit_branch, FT_BRANCH_BEQ,
+                                   la_a2, la_a0, &hit);
+        ft_bind_branch_label(&slow, *out);
+        if (check_interrupt && !merged) {
+            ft_resolve_branch_fixup(&pending_branch);
+        }
+    }
+
+    ADDR entry = ft_lats_cp_check_target(tb, succ_id, check_two, check_interrupt);
+    ft_emit_lats_static_call(out, entry, la_a5, false);
+    ft_emit_lats_tb_addr(out, tb);
+    if (inline_p0) {
+        ft_bind_branch_label(&hit, *out);
+        ft_resolve_branch_fixup(&hit_branch);
+    }
+}
+#endif
+
 static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
                                           uint32_t **out, int succ_id,
                                           target_ulong target,
@@ -233,21 +343,57 @@ static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
         ft_emit_tu_indirect_dispatch_exit(tb, out, la_a5, la_a6);
         return;
     }
-    /* A direct patch is valid only while the destination has the same
-     * physical backing. A different virtual page can change independently
-     * of this TB (e.g. a process-private copy of a shared code page).
-     * Dispatch through the current mapping until QT emits page-check stubs.
-     */
-    if (((target ^ tb->pc) & TARGET_PAGE_MASK) ||
-        ((target ^ (target + 15)) & TARGET_PAGE_MASK) ||
-        !lsenv->tr_data->can_link) {
+    bool cross_page = ((target ^ tb->pc) & TARGET_PAGE_MASK) != 0;
+    bool near_end = ((target ^ (target + 16)) & TARGET_PAGE_MASK) != 0;
+    bool checked = false;
+#if defined(QUICKTRANS_LATS_SPLIT_TB_ABI)
+    unsigned cpl = tb->flags & HF_CPL_MASK;
+    checked = (cross_page || near_end) && (cpl == 0 || cpl == 3) &&
+              (tb->flags & HF_CS64_MASK) && option_fast_itlb &&
+              (!cross_page || cp_check()) && (!near_end || cp_tb_check()) &&
+              !option_aot_save && !ft_tu_mode_enabled() &&
+              !(tb->bool_flags & (IS_AOT_TB | IS_TU_TB));
+#endif
+    bool check_interrupt = !latxs_check_interrupt_at_block_end() ||
+                           target <= tb->pc ||
+                           (!(tb->flags & HF_CPL_MASK) && succ_id == 1);
+    if (!lsenv->tr_data->can_link || ((cross_page || near_end) && !checked)) {
         tb->jmp_reset_offset[succ_id] = TB_JMP_OFFSET_INVALID;
         tb->jmp_insn_offset[succ_id] = TB_JMP_OFFSET_INVALID;
-        ft_emit_li64(out, la_a5, target);
-        ft_emit_store_env(out, la_a5, lsenv_offset_of_eip(lsenv),
+        ft_emit_li64(out, la_a1, target);
+        ft_emit_store_env(out, la_a1, lsenv_offset_of_eip(lsenv),
                           FT_LA_OPCODE_ST_D);
+        if (lsenv->tr_data->can_link && intb_link_enable()) {
+            FastBranchLabel pending_lookup = { 0 };
+            FastBranchFixup irq_lookup;
+
+            if (check_interrupt) {
+                int offset = (int)offsetof(X86CPU, neg.icount_decr.u32) -
+                             (int)offsetof(X86CPU, env);
+                ft_emit_load_env(out, la_a5, offset, FT_LA_OPCODE_LD_W);
+                ft_emit_branch_placeholder(out, &irq_lookup, FT_BRANCH_BLT,
+                                           la_a5, la_zero, &pending_lookup);
+            }
+            ft_emit_lats_tb_addr(out, tb);
+            ft_emit_lats_static_jump(out, ft_intb_lookup_target(tb, false),
+                                     la_a5);
+            if (!check_interrupt) {
+                return;
+            }
+            ft_bind_branch_label(&pending_lookup, *out);
+            ft_resolve_branch_fixup(&irq_lookup);
+        }
         ft_emit_jump_epilogue(out, ft_context_switch_ret0_target(), scratch_reg);
         return;
+    }
+    FastBranchLabel pending = { 0 };
+    FastBranchFixup irq_branch;
+    if (check_interrupt && !checked) {
+        int offset = (int)offsetof(X86CPU, neg.icount_decr.u32) -
+                     (int)offsetof(X86CPU, env);
+        ft_emit_load_env(out, la_a5, offset, FT_LA_OPCODE_LD_W);
+        ft_emit_branch_placeholder(out, &irq_branch, FT_BRANCH_BLT,
+                                   la_a5, la_zero, &pending);
     }
 #endif
     if (!option_lazypc) {
@@ -265,11 +411,42 @@ static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
     tb->jmp_target_addr[succ_id] = 0;
     tb->link_opt[succ_id] = 0;
 
+#if defined(CONFIG_SOFTMMU) && defined(QUICKTRANS_LATS_SPLIT_TB_ABI)
+    /* Async unlinking needs a patchable link slot. */
+    if (checked && option_int_opt == IRQ_CHECK_ASYNC_NOTIFY && !option_link_opt) {
+        check_interrupt = true;
+    }
+    bool bypass = checked && near_end && !cross_page && !check_interrupt;
+    uint32_t *check_start = NULL;
+    if (bypass) {
+        if ((uintptr_t)*out & 7) {
+            FT_LA_NOP_EMIT(out);
+        }
+        check_start = *out;
+    }
+#endif
     ft_emit_lats_tb_addr(out, tb);
-    while (ft_code_accl_padding((uintptr_t)tb->tc.ptr,
-                                (*out - (uint32_t *)tb->tc.ptr), 2)) {
+#if defined(CONFIG_SOFTMMU) && defined(QUICKTRANS_LATS_SPLIT_TB_ABI)
+    if (checked) {
+        if (cross_page) {
+            add_misc_flags(tb, succ_id ? MF_NTB_CROSSPAGE_1 : MF_NTB_CROSSPAGE_0);
+        }
+        tb->jmp_cp_data[succ_id] = 0;
+        tb->int_opt[succ_id] = !check_interrupt && option_int_opt == IRQ_CHECK_ASYNC_NOTIFY;
+        ft_emit_lats_page_check(tb, out, succ_id, target, near_end, check_interrupt);
+    }
+#endif
+    /* LATS patches the two words at this address in one atomic store. */
+    if ((uintptr_t)*out & 7) {
         FT_LA_NOP_EMIT(out);
     }
+#if defined(CONFIG_SOFTMMU) && defined(QUICKTRANS_LATS_SPLIT_TB_ABI)
+    if (bypass) {
+        size_t words = *out - check_start;
+        g_assert(words >= 2 && words <= TB_JMP_CP_DATA_OFF);
+        tb->jmp_cp_data[succ_id] = TB_JMP_CP_DATA_VALID | words;
+    }
+#endif
     off = (uintptr_t)*out - (uintptr_t)tb->tc.ptr;
     tb->jmp_insn_offset[succ_id] = off;
     tb->jmp_reset_offset[succ_id] = off + 8;
@@ -281,6 +458,16 @@ static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
         FT_LA_NOP_EMIT(out);
         ft_emit_lats_static_jump(out, cs_target, scratch_reg);
     }
+#ifdef CONFIG_SOFTMMU
+    if (check_interrupt && !checked) {
+        ft_bind_branch_label(&pending, *out);
+        ft_resolve_branch_fixup(&irq_branch);
+        ft_emit_li64(out, la_a5, target);
+        ft_emit_store_env(out, la_a5, lsenv_offset_of_eip(lsenv),
+                          FT_LA_OPCODE_ST_D);
+        ft_emit_jump_epilogue(out, ft_context_switch_ret0_target(), la_a4);
+    }
+#endif
     if (ft_debug_jcc_enabled()) {
         fprintf(stderr,
                 "[FT-JCC] tb=%p exit=%d code=%p next=0x%lx static=%p "
@@ -655,6 +842,14 @@ static void ft_emit_jump_epilogue(uint32_t **out, ADDR target,
     FT_LA_JIRL_EMIT(out, la_a0, scratch_reg, lower);
 #else
 #ifdef CONFIG_SOFTMMU
+    /* The executing TB and the static epilogue use the same DMW alias. */
+    int64_t delta = (int64_t)((uintptr_t)target - (uintptr_t)*out);
+
+    if (!(delta & 3) && delta >= -(1 << 27) && delta < (1 << 27)) {
+        FT_LA_B_EMIT(out, delta / 4);
+        return;
+    }
+
     /*
      * The static system epilogue saves all mapped guest GPRs.  Use a0 for
      * its target because the ret0 entry discards a0 before that save; t0/t1
@@ -724,6 +919,224 @@ static int ft_emit_tu_indirect_dispatch_exit(TranslationBlock *tb,
 }
 
 #ifndef QUICKTRANS_LATU
+#ifdef CONFIG_SOFTMMU
+static void ft_emit_load_env_off(uint32_t **out, int dst, int tmp,
+                                 int offset, bool is_64)
+{
+    if (ft_offset_fits_imm12(offset)) {
+        if (is_64) {
+            FT_LA_LD_D_EMIT(out, dst, la_s0, offset);
+        } else {
+            FT_LA_LD_WU_EMIT(out, dst, la_s0, offset);
+        }
+        return;
+    }
+    ft_emit_li64(out, tmp, (uint64_t)(int64_t)offset);
+    FT_LA_ADD_D_EMIT(out, tmp, la_s0, tmp);
+    if (is_64) {
+        FT_LA_LD_D_EMIT(out, dst, tmp, 0);
+    } else {
+        FT_LA_LD_WU_EMIT(out, dst, tmp, 0);
+    }
+}
+
+static void ft_emit_njc_current_flags(uint32_t **out, int dst, int tmp)
+{
+#if defined(CONFIG_TB_FLAGS_NO_EFLAGS)
+    (void)tmp;
+    ft_emit_load_env_off(out, dst, la_a7, offsetof(CPUX86State, hflags), false);
+#else
+    ft_emit_load_env_off(out, tmp, la_a7, lsenv_offset_of_eflags(lsenv), false);
+    ft_emit_li64(out, dst,
+                 IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK);
+    FT_LA_AND_EMIT(out, tmp, tmp, dst);
+    ft_emit_load_env_off(out, dst, la_a7, offsetof(CPUX86State, hflags), false);
+    FT_LA_OR_EMIT(out, dst, dst, tmp);
+#endif
+}
+
+static void ft_emit_jmp_cache_hash(uint32_t **out, int pc_reg,
+                                   int tmp_reg, int hash_reg)
+{
+    unsigned bits = latx_jmp_cache_bits();
+
+    switch (latx_jmp_cache_hash_mode()) {
+    case LATX_JMP_CACHE_HASH_LINE:
+        FT_LA_BSTRPICK_D_EMIT(out, hash_reg, pc_reg, bits - 1, 0);
+        return;
+    case LATX_JMP_CACHE_HASH_FULL:
+        FT_LA_SRLI_D_EMIT(out, tmp_reg, pc_reg, bits);
+        FT_LA_XOR_EMIT(out, tmp_reg, pc_reg, tmp_reg);
+        FT_LA_BSTRPICK_D_EMIT(out, hash_reg, tmp_reg, bits - 1, 0);
+        return;
+    case LATX_JMP_CACHE_HASH_PAGE:
+        break;
+    default:
+        g_assert_not_reached();
+    }
+
+    FT_LA_SRLI_D_EMIT(out, tmp_reg, pc_reg,
+                      TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+    FT_LA_XOR_EMIT(out, tmp_reg, pc_reg, tmp_reg);
+    if (option_table_addr) {
+        FT_LA_BSTRINS_D_EMIT(out, tmp_reg, tmp_reg, TARGET_PAGE_BITS - 1,
+                             TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+        FT_LA_BSTRPICK_D_EMIT(out, hash_reg, tmp_reg,
+                              TARGET_PAGE_BITS + TB_JMP_CACHE_BITS -
+                                  TB_JMP_PAGE_BITS - 1,
+                              TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+        return;
+    }
+    FT_LA_BSTRPICK_D_EMIT(out, hash_reg, tmp_reg,
+                          TARGET_PAGE_BITS + TB_JMP_CACHE_BITS -
+                              TB_JMP_PAGE_BITS - 1,
+                          TARGET_PAGE_BITS);
+    FT_LA_SLLI_D_EMIT(out, hash_reg, hash_reg, TB_JMP_PAGE_BITS);
+    FT_LA_BSTRINS_D_EMIT(out, hash_reg, tmp_reg, TB_JMP_PAGE_BITS - 1, 0);
+}
+
+static int ft_njc_cache_ptr_offset(const TranslationBlock *tb)
+{
+    if (tb && !(tb->flags & HF_CPL_MASK) &&
+        (tb->flags & HF_CS64_MASK) && !tb->cs_base) {
+        return lsenv_offset_of_latx_knjc_cache_ptr(lsenv);
+    }
+    return lsenv_offset_of_latx_njc_cache_ptr(lsenv);
+}
+
+static bool ft_emit_compact_njc_slot(const TranslationBlock *tb, uint32_t **out,
+                                     int pc_reg, int entry_reg, int tmp_reg)
+{
+    unsigned bits = latx_jmp_cache_bits();
+    LatxJmpCacheHashMode mode = latx_jmp_cache_hash_mode();
+    int cache_off = ft_njc_cache_ptr_offset(tb);
+
+    if (!option_njc_layout) {
+        return false;
+    }
+    QEMU_BUILD_BUG_ON(sizeof(LatxNJCEntry) != 32);
+    if (mode == LATX_JMP_CACHE_HASH_PAGE) {
+        bits = TB_JMP_CACHE_BITS;
+        FT_LA_SRLI_D_EMIT(out, entry_reg, pc_reg,
+                          TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
+        FT_LA_XOR_EMIT(out, tmp_reg, pc_reg, entry_reg);
+        ft_emit_load_env_off(out, entry_reg, la_a7, cache_off, true);
+        FT_LA_BSTRINS_D_EMIT(out, entry_reg, tmp_reg,
+                             TB_JMP_PAGE_BITS + 4, 5);
+        FT_LA_SRLI_D_EMIT(out, tmp_reg, tmp_reg, TARGET_PAGE_BITS);
+        FT_LA_BSTRINS_D_EMIT(out, entry_reg, tmp_reg,
+                             bits + 4, TB_JMP_PAGE_BITS + 5);
+        return true;
+    }
+    if (mode == LATX_JMP_CACHE_HASH_FULL) {
+        FT_LA_SRLI_D_EMIT(out, entry_reg, pc_reg, bits);
+        FT_LA_XOR_EMIT(out, tmp_reg, pc_reg, entry_reg);
+    } else {
+        g_assert(mode == LATX_JMP_CACHE_HASH_LINE);
+        tmp_reg = pc_reg;
+    }
+    ft_emit_load_env_off(out, entry_reg, la_a7, cache_off, true);
+    FT_LA_BSTRINS_D_EMIT(out, entry_reg, tmp_reg, bits + 4, 5);
+    return true;
+}
+
+static void ft_emit_inline_njc_lookup(TranslationBlock *tb, uint32_t **out,
+                                      FastBranchLabel *miss,
+                                      FastBranchFixup *fixups, int *fixup_nr)
+{
+    bool compact = latx_jmp_cache_compact_enabled() &&
+                   (tb->flags & HF_CS64_MASK) && !tb->cs_base;
+    int n = 0;
+
+    /*
+     * a1 holds the guest target PC and a7 is dedicated to ft_emit_load_env_off.
+     * Keep t0-t7 mapped guest GPRs intact until intb_lookup or target TB.
+     */
+    ft_emit_njc_current_flags(out, la_a5, la_a2);
+    if (compact) {
+        if (!ft_emit_compact_njc_slot(tb, out, la_a1, la_a4, la_a2)) {
+            ft_emit_jmp_cache_hash(out, la_a1, la_a3, la_a2);
+            ft_emit_load_env_off(out, la_a4, la_a7,
+                                 ft_njc_cache_ptr_offset(tb),
+                                 true);
+            FT_LA_SLLI_D_EMIT(out, la_a2, la_a2, 5);
+            FT_LA_ADD_D_EMIT(out, la_a4, la_a2, la_a4);
+        }
+        /* intb_fsht_after_njc[fid] fills the saved LatxNJCEntry slot in ra. */
+        FT_LA_OR_EMIT(out, la_ra, la_a4, la_zero);
+        FT_LA_LD_D_EMIT(out, la_a0, la_a4, offsetof(LatxNJCEntry, tcptr));
+        ft_emit_branch_placeholder(out, &fixups[n++], FT_BRANCH_BEQZ,
+                                   la_a0, la_zero, miss);
+        FT_LA_LD_D_EMIT(out, la_a2, la_a4, offsetof(LatxNJCEntry, pc));
+        ft_emit_branch_placeholder(out, &fixups[n++], FT_BRANCH_BNE,
+                                   la_a2, la_a1, miss);
+        FT_LA_LD_WU_EMIT(out, la_a2, la_a4, offsetof(LatxNJCEntry, flags));
+        ft_emit_branch_placeholder(out, &fixups[n++], FT_BRANCH_BNE,
+                                   la_a2, la_a5, miss);
+#ifdef CONFIG_LATX_TU
+        if (aot_tu_enabled() && hamt_enabled() && hamt_mode_dmw() &&
+            option_soft_ras && option_rastoptp &&
+            option_int_opt == IRQ_CHECK_ASYNC_NOTIFY) {
+            FT_LA_LD_D_EMIT(out, la_a2, la_a4,
+                            offsetof(LatxNJCEntry, call_tcptr));
+            ft_emit_branch_placeholder(out, &fixups[n++], FT_BRANCH_BEQZ,
+                                       la_a2, la_zero, miss);
+            ft_emit_branch_placeholder(out, &fixups[n++], FT_BRANCH_BNE,
+                                       la_a2, la_a0, miss);
+        }
+#endif
+        FT_LA_JIRL_EMIT(out, la_zero, la_a0, 0);
+        *fixup_nr = n;
+        return;
+    }
+
+    QEMU_BUILD_BUG_ON(CF_INVALID != (1U << 18));
+#ifdef LATX_PCREL
+    QEMU_BUILD_BUG_ON(sizeof(CPUJumpCacheEntry) != 16);
+#else
+    QEMU_BUILD_BUG_ON(sizeof(CPUJumpCacheEntry) != 8);
+#endif
+    ft_emit_jmp_cache_hash(out, la_a1, la_a3, la_a2);
+    ft_emit_load_env_off(out, la_a4, la_a7,
+                         lsenv_offset_of_tb_jmp_cache_ptr(lsenv), true);
+#ifdef LATX_PCREL
+    FT_LA_ALSL_D_EMIT(out, la_a4, la_a2, la_a4, 3);
+#else
+    FT_LA_ALSL_D_EMIT(out, la_a4, la_a2, la_a4, 2);
+#endif
+    if (!option_table_addr && hamt_enabled() && hamt_mode_dmw()) {
+        FT_LA_LU52I_D_EMIT(out, la_a4, la_a4, -0x700);
+    }
+    FT_LA_LD_D_EMIT(out, la_a0, la_a4, offsetof(CPUJumpCacheEntry, tb));
+    ft_emit_branch_placeholder(out, &fixups[n++], FT_BRANCH_BEQZ,
+                               la_a0, la_zero, miss);
+    if (hamt_enabled() && hamt_mode_dmw()) {
+        FT_LA_LU52I_D_EMIT(out, la_a0, la_a0, -0x700);
+    }
+    FT_LA_LD_D_EMIT(out, la_a2, la_a0, offsetof(TranslationBlock, pc));
+    ft_emit_branch_placeholder(out, &fixups[n++], FT_BRANCH_BNE,
+                               la_a2, la_a1, miss);
+    FT_LA_LD_WU_EMIT(out, la_a2, la_a0, offsetof(TranslationBlock, cflags));
+    FT_LA_BSTRPICK_D_EMIT(out, la_a2, la_a2, 18, 18);
+    ft_emit_branch_placeholder(out, &fixups[n++], FT_BRANCH_BNEZ,
+                               la_a2, la_zero, miss);
+    FT_LA_LD_WU_EMIT(out, la_a2, la_a0, offsetof(TranslationBlock, cs_base));
+    ft_emit_load_env_off(out, la_a3, la_a7,
+                         offsetof(CPUX86State, segs[R_CS].base), true);
+    ft_emit_branch_placeholder(out, &fixups[n++], FT_BRANCH_BNE,
+                               la_a2, la_a3, miss);
+    FT_LA_LD_WU_EMIT(out, la_a2, la_a0, offsetof(TranslationBlock, flags));
+    ft_emit_branch_placeholder(out, &fixups[n++], FT_BRANCH_BNE,
+                               la_a2, la_a5, miss);
+    FT_LA_LD_D_EMIT(out, la_a0, la_a0, offsetof(TranslationBlock, tc.ptr));
+    if (hamt_enabled() && hamt_mode_dmw()) {
+        FT_LA_LU52I_D_EMIT(out, la_a0, la_a0, -0x700);
+    }
+    FT_LA_JIRL_EMIT(out, la_zero, la_a0, 0);
+    *fixup_nr = n;
+}
+#endif
+
 static int ft_emit_lats_indirect_lookup_exit(TranslationBlock *tb,
                                              uint32_t **out,
                                              int target_reg,
@@ -734,9 +1147,19 @@ static int ft_emit_lats_indirect_lookup_exit(TranslationBlock *tb,
 #ifdef CONFIG_SOFTMMU
     FastBranchLabel interrupt = { 0 };
     FastBranchFixup interrupt_fixup;
-    bool check_interrupt = option_int_opt == 2 &&
-                           (!is_ret || !(tb->flags & HF_CPL_MASK));
+    bool emit_inline_njc = !is_ret && tb && lsenv->tr_data->can_indir_link &&
+                           (!(tb->flags & HF_CPL_MASK) || !jit_tu_requested()) &&
+                           intb_link_enable() && intb_njc_enabled();
 
+#ifdef CONFIG_LATX_PRINT
+    if (option_intb_counter) {
+        emit_inline_njc = false;
+    }
+#endif
+    bool check_interrupt = (!latxs_check_interrupt_at_block_end() ||
+                            option_int_opt == IRQ_CHECK_BLOCK_END ||
+                            !(tb->flags & HF_CPL_MASK)) &&
+                           (!is_ret || !(tb->flags & HF_CPL_MASK));
     if (tb->flags & HF_INHIBIT_IRQ_MASK) {
         return ft_emit_tu_indirect_dispatch_exit(tb, out, target_reg,
                                                  scratch_reg);
@@ -745,11 +1168,15 @@ static int ft_emit_lats_indirect_lookup_exit(TranslationBlock *tb,
     (void)is_ret;
 #endif
 
-    /* intb_lookup uses a6 to identify the TB that produced this exit. */
-    ft_emit_lats_tb_addr(out, tb);
     ft_prepare_tu_env_dispatch_exit(tb, 0);
     ft_emit_store_env(out, target_reg, lsenv_offset_of_eip(lsenv),
                       FT_LA_OPCODE_ST_D);
+#if defined(QUICKTRANS_LATS_SPLIT_TB_ABI) || defined(CONFIG_SOFTMMU)
+    /* Move target into a1 before check_interrupt clobbers scratch_reg. */
+    if (target_reg != la_a1) {
+        FT_LA_OR_EMIT(out, la_a1, target_reg, la_zero);
+    }
+#endif
 #ifdef CONFIG_SOFTMMU
     if (check_interrupt) {
         const int int_offset =
@@ -760,12 +1187,40 @@ static int ft_emit_lats_indirect_lookup_exit(TranslationBlock *tb,
         ft_emit_branch_placeholder(out, &interrupt_fixup, FT_BRANCH_BLT,
                                    scratch_reg, la_zero, &interrupt);
     }
+    if (emit_inline_njc) {
+        FastBranchLabel njc_miss = { 0 };
+        FastBranchFixup fixups[6];
+        int fixup_nr = 0;
+
+        ft_emit_inline_njc_lookup(tb, out, &njc_miss, fixups, &fixup_nr);
+        ft_bind_branch_label(&njc_miss, *out);
+        for (int i = 0; i < fixup_nr; ++i) {
+            ft_resolve_branch_fixup(&fixups[i]);
+        }
+    }
 #endif
-#ifdef QUICKTRANS_LATS_SPLIT_TB_ABI
-    /* Current LATS lookup entries take the guest target in a1. */
-    FT_LA_OR_EMIT(out, la_a1, target_reg, la_zero);
+    /* intb_lookup uses a6 to identify the TB that produced this exit. */
+    ft_emit_lats_tb_addr(out, tb);
+#ifdef CONFIG_SOFTMMU
+    {
+        bool after_inline_njc = emit_inline_njc &&
+                                latx_jmp_cache_compact_enabled() &&
+                                option_table_addr &&
+                                (tb->flags & HF_CS64_MASK) &&
+                                !tb->cs_base &&
+                                !intb_njc_inline_enabled() &&
+                                (!(tb->flags & HF_CPL_MASK) ||
+                                 !tucp_fast_fsht_check());
+        if (after_inline_njc) {
+            g_assert(scratch_reg != la_ra);
+        }
+        ft_emit_lats_static_jump(
+            out, ft_intb_lookup_target(tb, after_inline_njc),
+            scratch_reg);
+    }
+#else
+    ft_emit_lats_static_jump(out, ft_intb_lookup_target(tb, false), scratch_reg);
 #endif
-    ft_emit_lats_static_jump(out, ft_intb_lookup_target(tb), scratch_reg);
 #ifdef CONFIG_SOFTMMU
     if (check_interrupt) {
         ft_bind_branch_label(&interrupt, *out);

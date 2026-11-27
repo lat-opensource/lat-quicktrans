@@ -78,8 +78,14 @@ static void *ft_x87_binary_helpers[3][6];
 #define FT_LA_OPCODE_ST_W 2
 #define helper_fxsave ((void *)5)
 #define helper_fxrstor ((void *)6)
-#define ft_emit_load_env(out,reg,off,op) dummy(out)
-#define ft_emit_store_env(out,reg,off,op) dummy(out)
+typedef struct { uint64_t tmparea[1]; } CPUX86State;
+#define FT_LA_OPCODE_LD_D 3
+#define FT_LA_OPCODE_ST_D 4
+#define FT_LA_OPCODE_LD_HU 5
+#define FT_LA_OPCODE_ST_H 6
+enum { TEST_ENV_LOAD = 990, TEST_ENV_STORE };
+#define ft_emit_load_env(out,reg,off,op) record(out, TEST_ENV_LOAD, (int[]){reg,off,op}, 3)
+#define ft_emit_store_env(out,reg,off,op) record(out, TEST_ENV_STORE, (int[]){reg,off,op}, 3)
 #define ft_emit_mxcsr_flags_from_fcsr(out,reg) do {assert(last_helper==NULL);dummy(out);} while(0)
 #define ft_emit_lats_softfpu_mxcsr(out,reg) do {assert(last_helper==helper_fxrstor);dummy(out);} while(0)
 typedef struct {unsigned char float_rounding_mode; unsigned short float_exception_flags;} float_status;
@@ -95,8 +101,9 @@ static void dummy(uint32_t **out){*(*out)++=999;}
 #define ft_emit_nofp_helper_epilogue(out, context) dummy(out)
 #define ft_emit_default_helper_call(out, helper, mask, context) do {last_helper=(helper);last_pointer_mask=(mask);helper_calls++;dummy(out);} while(0)
 #define helper_fsincos ((void *)3)
-#define ft_emit_default_helper_prologue(out, fprs) (dummy(out),true)
-#define ft_emit_default_helper_epilogue(out, ctx, fprs) dummy(out)
+static bool prologue_fprs, epilogue_fprs;
+#define ft_emit_default_helper_prologue(out, fprs) (prologue_fprs=(fprs),dummy(out),true)
+#define ft_emit_default_helper_epilogue(out, ctx, fprs) (epilogue_fprs=(fprs),dummy(out))
 #define helper_fildll_ST0 0
 #define helper_fldenv 0
 #define ft_fits_simm12(v) ((v)>=-2048 && (v)<=2047)
@@ -412,19 +419,20 @@ int main(void){
         FastTemplateFields f={0};out=buf;use_static_context=false;
         assert(!ft_emit_x87_environment_fallback(&out,&f,0,data32,helper));assert(out==buf);
         use_static_context=true;assert(ft_emit_x87_environment_fallback(&out,&f,0,data32,helper));
-        assert(buf[0]==OP_ADDI_D && operands[0][0]==la_a2);
-        int address_copy=0,format_arg=0;
+        assert(buf[0]==OP_ADDI_D && operands[0][0]==la_t0);
+        assert(buf[1]==TEST_ENV_STORE && operands[1][0]==la_t0);
+        int address_load=0,format_arg=0;
         for(uint32_t *p=buf;p<out;p++) {
             int i=p-buf;
-            if(*p==OP_OR && operands[i][0]==la_a1) {
-                assert(operands[i][1]==la_a2);address_copy++;
+            if(*p==TEST_ENV_LOAD && operands[i][0]==la_a1) {
+                assert(operands[i][1]==operands[1][1]);address_load++;
             }
             if(*p==OP_ADDI_D && operands[i][0]==la_a2 && operands[i][1]==la_zero) {
-                assert(address_copy==1 && operands[i][2]==data32);format_arg++;
+                assert(address_load==1 && operands[i][2]==data32);format_arg++;
             }
         }
-        assert(address_copy==1 && format_arg==1);
-        assert(last_helper==helper && last_pointer_mask==3);
+        assert(address_load==1 && format_arg==1);
+        assert(last_helper==helper && last_pointer_mask==1);
     }
     for (int restore=0; restore<2; restore++) {
         FastTemplateFields f={0};out=buf;use_static_context=false;
@@ -432,7 +440,10 @@ int main(void){
         use_static_context=true;last_helper=NULL;
         assert(ft_emit_x87_fx_fallback(&out,&f,0,restore));
         assert(buf[0]==OP_ADDI_D && operands[0][0]==la_a2);
-        assert(buf[2]==OP_OR && operands[2][0]==la_a1 && operands[2][1]==la_a2);
+        assert(buf[1]==TEST_ENV_STORE && operands[1][0]==la_a2 && operands[1][2]==FT_LA_OPCODE_ST_D);
+        assert(buf[3]==TEST_ENV_LOAD && operands[3][0]==la_a1 && operands[3][2]==FT_LA_OPCODE_LD_D);
+        assert(operands[1][1]==offsetof(CPUX86State,tmparea[0]) && operands[3][1]==operands[1][1]);
+        assert(prologue_fprs && epilogue_fprs);
         assert(last_helper==(restore?helper_fxrstor:helper_fxsave));
         assert(last_pointer_mask==1);
     }
@@ -442,10 +453,11 @@ int main(void){
         assert(!ft_emit_x87_integer_fallback(&out,&f,0));assert(out==buf);
         use_static_context=true;
         assert(ft_emit_x87_integer_fallback(&out,&f,0));
-        assert(buf[0]==OP_MOVFR2GR_D && operands[0][0]==la_a2 && operands[0][1]==ft_vscratch+1);
-        assert(buf[2]==OP_OR && operands[2][0]==la_a1 && operands[2][1]==la_a2);
+        assert(buf[0]==OP_MOVFR2GR_D && operands[0][0]==la_t0 && operands[0][1]==ft_vscratch+1);
+        assert(buf[1]==TEST_ENV_STORE && operands[1][0]==la_t0);
+        assert(buf[3]==TEST_ENV_LOAD && operands[3][0]==la_a1 && operands[3][1]==operands[1][1]);
         assert(last_helper==helper_fildll_ST0 && last_pointer_mask==1);
-        for(uint32_t *p=buf;p<out;p++)assert(*p!=OP_LD_D && *p!=OP_LD_W && *p!=OP_ST_D);
+        for(uint32_t *p=buf;p<out;p++)assert(*p!=OP_LD_W);
     }
     const int fallback_kinds[]={FT_X87_FIST_M16,FT_X87_FIST_M32,FT_X87_FISTP_M16,FT_X87_FISTP_M64,FT_X87_FISTP_M32};
     for(int k=0;k<5;k++){
