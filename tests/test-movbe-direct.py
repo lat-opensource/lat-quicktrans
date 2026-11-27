@@ -43,7 +43,13 @@ int main(void){uint64_t state=0x70123456789abcdeULL;unsigned cases=0;
   for(int i=0;i<32;i++)r[i]=state;r[reg]=value;r[31]=0;mem=value;uint64_t initial=r[reg];uint32_t code[32];
   int n=ft_emit_movbe_template(&f,0,0,code);uint64_t result=0;
   for(int i=0;i<w/8;i++)result|=((value>>(i*8))&255)<<(w-8-i*8);
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+  /* The store consumes the low reversed bits directly. A 32-bit load
+   * also clears the high word of the guest register. */
+  assert(n==(isstore || w==64 ? 2 : 3));
+#else
   assert(n==(isstore?(w==64?2:3):(w==64?(EXPECT_LOCAL?2:3):w==32?(EXPECT_LOCAL?3:4):4)));
+#endif
   if(isstore)assert(mem==result&&r[reg]==initial);
   else {assert(mem==value);assert(r[reg]==(w==16?(initial&~65535ULL)|result:result));}
   cases++;
