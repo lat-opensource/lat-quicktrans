@@ -103,66 +103,103 @@ static void ft_vpaes_subbytes_lsx(uint32_t **out, int dst, int zero, int t0, int
     FT_LA_VXORI_B_EMIT(out, dst, dst, 99);
 }
 
-static void ft_vpaes_invsubbytes_lsx(uint32_t **out, int dst, int zero, int t0, int t1,
-                                     int t2, int t3, int t4)
+static inline __attribute__((always_inline)) int ft_vpaes_dec_table_lsx(
+    uint32_t **out, int base, int table, int *loaded, int index)
 {
-    FT_LA_VXOR_V_EMIT(out, zero, zero, zero);
-    FT_LA_VXORI_B_EMIT(out, dst, dst, 99);
-    FT_LA_VANDI_B_EMIT(out, t0, dst, 0x0f);
-    FT_LA_VSRLI_B_EMIT(out, t1, dst, 4);
-    FT_LA_VSHUF_B_EMIT(out, t1, zero, 1, t1);
-    FT_LA_VSHUF_B_EMIT(out, dst, zero, 0, t0);
-    FT_LA_VXOR_V_EMIT(out, dst, dst, t1);
-    FT_LA_VANDI_B_EMIT(out, t0, dst, 0x0f);
-    FT_LA_VSRLI_B_EMIT(out, t1, dst, 4);
-    FT_LA_VSHUF_B_EMIT(out, t2, zero, 2, t1);
-    FT_LA_VSHUF_B_EMIT(out, t3, zero, 3, t0);
-    FT_LA_VXOR_V_EMIT(out, t0, t1, t0);
-    FT_LA_VXOR_V_EMIT(out, t2, t2, t3);
-    FT_LA_VSHUF_B_EMIT(out, t4, zero, 2, t0);
-    FT_LA_VSHUF_B_EMIT(out, t2, zero, 2, t2);
-    FT_LA_VXOR_V_EMIT(out, t3, t4, t3);
-    FT_LA_VXOR_V_EMIT(out, t0, t2, t0);
-    FT_LA_VSHUF_B_EMIT(out, t3, zero, 2, t3);
-    FT_LA_VXOR_V_EMIT(out, t3, t3, t1);
-    FT_LA_VSHUF_B_EMIT(out, t0, zero, 4, t0);
-    FT_LA_VSHUF_B_EMIT(out, t1, zero, 5, t3);
-    FT_LA_VXOR_V_EMIT(out, dst, t0, t1);
+    if (base < 0) {
+        return index;
+    }
+    if (*loaded != index) {
+        FT_LA_VLD_EMIT(out, table, base, index * 16);
+        *loaded = index;
+    }
+    return table;
 }
 
-static void ft_vpaes_xtime_table_lsx(uint32_t **out, int dst, int src, int tmp,
+static inline __attribute__((always_inline)) void ft_vpaes_invsubbytes_lsx(
+    uint32_t **out, int dst, int zero, int t0, int t1, int t2, int t3, int t4,
+    int base, int table)
+{
+    uint32_t *code = *out;
+    int loaded = -1;
+    int lookup;
+
+    FT_LA_VXOR_V_EMIT(&code, zero, zero, zero);
+    FT_LA_VXORI_B_EMIT(&code, dst, dst, 99);
+    FT_LA_VANDI_B_EMIT(&code, t0, dst, 0x0f);
+    FT_LA_VSRLI_B_EMIT(&code, t1, dst, 4);
+    lookup = ft_vpaes_dec_table_lsx(&code, base, table, &loaded, 1);
+    FT_LA_VSHUF_B_EMIT(&code, t1, zero, lookup, t1);
+    lookup = ft_vpaes_dec_table_lsx(&code, base, table, &loaded, 0);
+    FT_LA_VSHUF_B_EMIT(&code, dst, zero, lookup, t0);
+    FT_LA_VXOR_V_EMIT(&code, dst, dst, t1);
+    FT_LA_VANDI_B_EMIT(&code, t0, dst, 0x0f);
+    FT_LA_VSRLI_B_EMIT(&code, t1, dst, 4);
+    lookup = ft_vpaes_dec_table_lsx(&code, base, table, &loaded, 2);
+    FT_LA_VSHUF_B_EMIT(&code, t2, zero, lookup, t1);
+    lookup = ft_vpaes_dec_table_lsx(&code, base, table, &loaded, 3);
+    FT_LA_VSHUF_B_EMIT(&code, t3, zero, lookup, t0);
+    FT_LA_VXOR_V_EMIT(&code, t0, t1, t0);
+    FT_LA_VXOR_V_EMIT(&code, t2, t2, t3);
+    lookup = ft_vpaes_dec_table_lsx(&code, base, table, &loaded, 2);
+    FT_LA_VSHUF_B_EMIT(&code, t4, zero, lookup, t0);
+    lookup = ft_vpaes_dec_table_lsx(&code, base, table, &loaded, 2);
+    FT_LA_VSHUF_B_EMIT(&code, t2, zero, lookup, t2);
+    FT_LA_VXOR_V_EMIT(&code, t3, t4, t3);
+    FT_LA_VXOR_V_EMIT(&code, t0, t2, t0);
+    lookup = ft_vpaes_dec_table_lsx(&code, base, table, &loaded, 2);
+    FT_LA_VSHUF_B_EMIT(&code, t3, zero, lookup, t3);
+    FT_LA_VXOR_V_EMIT(&code, t3, t3, t1);
+    lookup = ft_vpaes_dec_table_lsx(&code, base, table, &loaded, 4);
+    FT_LA_VSHUF_B_EMIT(&code, t0, zero, lookup, t0);
+    lookup = ft_vpaes_dec_table_lsx(&code, base, table, &loaded, 5);
+    FT_LA_VSHUF_B_EMIT(&code, t1, zero, lookup, t3);
+    FT_LA_VXOR_V_EMIT(&code, dst, t0, t1);
+    *out = code;
+}
+
+static inline __attribute__((always_inline)) void ft_vpaes_xtime_table_lsx(uint32_t **out, int dst, int src, int tmp,
                                      int tab_lo, int tab_hi)
 {
-    FT_LA_VANDI_B_EMIT(out, tmp, src, 0x0f);
-    FT_LA_VSRLI_B_EMIT(out, dst, src, 4);
-    FT_LA_VSHUF_B_EMIT(out, tmp, tab_lo, tab_lo, tmp);
-    FT_LA_VSHUF_B_EMIT(out, dst, tab_hi, tab_hi, dst);
-    FT_LA_VXOR_V_EMIT(out, dst, dst, tmp);
+    uint32_t *code = *out;
+
+    FT_LA_VANDI_B_EMIT(&code, tmp, src, 0x0f);
+    FT_LA_VSRLI_B_EMIT(&code, dst, src, 4);
+    FT_LA_VSHUF_B_EMIT(&code, tmp, tab_lo, tab_lo, tmp);
+    FT_LA_VSHUF_B_EMIT(&code, dst, tab_hi, tab_hi, dst);
+    FT_LA_VXOR_V_EMIT(&code, dst, dst, tmp);
+    *out = code;
 }
 
-static void ft_vpaes_mixcolumns_xtime_lsx(uint32_t **out, int dst, int tab_lo,
+static inline __attribute__((always_inline)) void ft_vpaes_mixcolumns_xtime_lsx(uint32_t **out, int dst, int tab_lo,
                                           int tab_hi, int t0, int t1, int t2, int t3)
 {
-    ft_vpaes_xtime_table_lsx(out, t0, dst, t3, tab_lo, tab_hi);
-    FT_LA_VSHUF4I_B_EMIT(out, t1, dst, 0x39);
-    FT_LA_VSHUF4I_B_EMIT(out, t2, dst, 0x4e);
-    ft_vpaes_xtime_table_lsx(out, dst, t1, t3, tab_lo, tab_hi);
-    FT_LA_VSHUF4I_B_EMIT(out, t3, t2, 0x39);
-    FT_LA_VXOR_V_EMIT(out, t2, t2, t3);
-    FT_LA_VXOR_V_EMIT(out, dst, dst, t1);
-    FT_LA_VXOR_V_EMIT(out, dst, dst, t0);
-    FT_LA_VXOR_V_EMIT(out, dst, dst, t2);
+    uint32_t *code = *out;
+
+    ft_vpaes_xtime_table_lsx(&code, t0, dst, t3, tab_lo, tab_hi);
+    FT_LA_VSHUF4I_B_EMIT(&code, t1, dst, 0x39);
+    FT_LA_VSHUF4I_B_EMIT(&code, t2, dst, 0x4e);
+    ft_vpaes_xtime_table_lsx(&code, dst, t1, t3, tab_lo, tab_hi);
+    FT_LA_VSHUF4I_B_EMIT(&code, t3, t2, 0x39);
+    FT_LA_VXOR_V_EMIT(&code, t2, t2, t3);
+    FT_LA_VXOR_V_EMIT(&code, dst, dst, t1);
+    FT_LA_VXOR_V_EMIT(&code, dst, dst, t0);
+    FT_LA_VXOR_V_EMIT(&code, dst, dst, t2);
+    *out = code;
 }
 
-static void ft_vpaes_invmixcolumns_xtime_lsx(uint32_t **out, int dst, int tab_lo,
+static inline __attribute__((always_inline)) void ft_vpaes_invmixcolumns_xtime_lsx(uint32_t **out, int dst, int tab_lo,
                                              int tab_hi, int t0, int t1, int t2, int t3)
 {
-    FT_LA_VSHUF4I_B_EMIT(out, t0, dst, 0x4e);
-    FT_LA_VXOR_V_EMIT(out, t0, t0, dst);
-    ft_vpaes_xtime_table_lsx(out, t0, t0, t1, tab_lo, tab_hi);
-    ft_vpaes_xtime_table_lsx(out, t0, t0, t1, tab_lo, tab_hi);
-    FT_LA_VXOR_V_EMIT(out, dst, dst, t0);
-    ft_vpaes_mixcolumns_xtime_lsx(out, dst, tab_lo, tab_hi, t0, t1, t2, t3);
+    uint32_t *code = *out;
+
+    FT_LA_VSHUF4I_B_EMIT(&code, t0, dst, 0x4e);
+    FT_LA_VXOR_V_EMIT(&code, t0, t0, dst);
+    ft_vpaes_xtime_table_lsx(&code, t0, t0, t1, tab_lo, tab_hi);
+    ft_vpaes_xtime_table_lsx(&code, t0, t0, t1, tab_lo, tab_hi);
+    FT_LA_VXOR_V_EMIT(&code, dst, dst, t0);
+    ft_vpaes_mixcolumns_xtime_lsx(&code, dst, tab_lo, tab_hi, t0, t1, t2, t3);
+    *out = code;
 }
 
 static void ft_vpaes_subbytes_lasx(uint32_t **out, int dst, int zero, int t0, int t1,
