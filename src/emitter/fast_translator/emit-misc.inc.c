@@ -11,13 +11,81 @@
 static inline bool ft_emit_zero_code_allowed(const FastTemplateFields *fields)
 {
 #ifdef QUICKTRANS_LATU
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+    /* Preserve the existing liveness decision. A register-only CMP or TEST
+     * whose flags are dead requires no data or flag result. Leave patterns,
+     * memory reads and the legacy nonzero-immediate paths in their emitters. */
+    if (fields->skip_flags && !fields->instptn_skip &&
+        fields->pattern_inputs == FT_PATTERN_NONE &&
+        fields->prefix0 != dt_X86_PREFIX_LOCK &&
+        (fields->alu_op == FT_ALU_CMP || fields->alu_op == FT_ALU_TEST)) {
+        switch (fields->alu_form) {
+        case FT_ALU_FORM_RM_R:
+        case FT_ALU_FORM_R_RM:
+            return fields->modrm_mod == 3 &&
+                   (fields->alu_width != 8 ||
+                    (!ft_modrm_rm_is_high8(fields) &&
+                     !ft_modrm_reg_is_high8(fields)));
+        case FT_ALU_FORM_RM_IMM:
+            return fields->modrm_mod == 3 && fields->imm == 0 &&
+                   (fields->alu_width != 8 || !ft_modrm_rm_is_high8(fields));
+        case FT_ALU_FORM_ACC_IMM:
+            return fields->imm == 0;
+        default:
+            break;
+        }
+    }
+#endif
     switch (fields->kind) {
     case FT_ENDBR32:
     case FT_ENDBR64:
     case FT_PAUSE:
         return true;
 #ifndef CONFIG_SOFTMMU
+    case FT_SHLD_RM_R_IMM8:
+    case FT_SHRD_RM_R_IMM8:
+        return ft_double_shift_zero_preserves_register(fields);
+    case FT_CMPXCHG_RM8_R8:
+    case FT_CMPXCHG_RM16_R16:
+    case FT_CMPXCHG_RM64_R64:
+        /* The self-exchange only defines flags. A 32-bit write is excluded
+         * because it still clears the high half in a 64-bit guest. */
+        return fields->skip_flags && fields->modrm_mod == 3 &&
+               fields->id == dt_X86_INS_CMPXCHG &&
+               fields->prefix0 != dt_X86_PREFIX_LOCK &&
+               ft_modrm_rm_index(fields) == rax_index &&
+               ft_modrm_reg_index(fields) == rax_index;
+#ifndef QUICKTRANS_LATU_I386
+    case FT_MOV_RM64_R64:
+    case FT_MOV_R64_RM64:
+        /* Full-width self-moves have no register or flag effect. */
+        return fields->modrm_mod == 3 && ft_rex_w(fields) &&
+               fields->prefix0 != dt_X86_PREFIX_LOCK &&
+               ft_modrm_reg_index(fields) < GPR_NUM &&
+               ft_modrm_reg_index(fields) == ft_modrm_rm_index(fields);
+    case FT_ROL_RM64_IMM8:
+    case FT_ROR_RM64_IMM8:
+        return (fields->imm & 63) == 0 && fields->modrm_mod == 3 &&
+               fields->opcode0 == 0xc1 &&
+               fields->modrm_reg == (fields->kind == FT_ROL_RM64_IMM8 ? 0 : 1) &&
+               ft_rex_w(fields) &&
+               fields->prefix0 != dt_X86_PREFIX_LOCK &&
+               ft_modrm_rm_index(fields) < GPR_NUM;
+#endif
     case FT_SHIFT_RM_IMM8:
+#ifndef QUICKTRANS_LATU_I386
+        /* A masked count of zero leaves a 64-bit register and flags intact. */
+        if ((fields->imm & 31) != 0) {
+            return false;
+        }
+        if (ft_rex_w(fields)) {
+            return fields->opcode0 == 0xc1 && fields->modrm_mod == 3 &&
+                   (fields->modrm_reg <= 1 || fields->modrm_reg >= 4) &&
+                   (fields->imm & 63) == 0 &&
+                   fields->prefix0 != dt_X86_PREFIX_LOCK &&
+                   ft_modrm_rm_index(fields) < GPR_NUM;
+        }
+#endif
         /* A zero-count r32 rotate preserves flags but still clears highs.
          * Only the ordinary-TB demand proof may remove that last effect.
          * Decoder/sample/TU defaults leave omit_zext32 false.
@@ -30,6 +98,14 @@ static inline bool ft_emit_zero_code_allowed(const FastTemplateFields *fields)
                fields->prefix0 != dt_X86_PREFIX_LOCK && fields->segment < 0 &&
                ft_modrm_rm_index(fields) < GPR_NUM &&
                (fields->imm & 31) == 0 && ft_omit_gpr_zext32(fields);
+#endif
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+    case FT_PREFETCH:
+        /* LATU emits no read hint for the unprefixed AMD 0F 0D /0 form. */
+        return fields->opcode0 == 0x0f && fields->opcode1 == 0x0d &&
+               fields->modrm_mod != 3 && fields->modrm_reg == 0 &&
+               fields->prefix0 == 0 && fields->prefix2 == 0 &&
+               fields->segment < 0 && !fields->addr16;
 #endif
     case FT_PREFETCHNTA:
     case FT_PREFETCHT1:
@@ -48,7 +124,8 @@ static inline bool ft_emit_zero_code_allowed(const FastTemplateFields *fields)
                ft_modrm_rm_index(fields) < XMM_NUM &&
                (fields->imm & 0xff) == 0;
     case FT_NOP_MULTI:
-        return (fields->id == dt_X86_INS_NOP &&
+        return ((fields->id == dt_X86_INS_NOP ||
+                 fields->id == dt_X86_INS_FSETPM) &&
                 fields->prefix0 != dt_X86_PREFIX_LOCK) ||
                (fields->id == dt_X86_INS_FNOP && !option_soft_fpu);
     case FT_BNDMOV:
@@ -259,7 +336,7 @@ static int ft_emit_nop_template(const FastTemplateFields *fields, TranslationBlo
         ft_emit_helper_prologue(&out);
         ft_emit_li64(&out, la_t0, pc);
         ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv),
-                          FT_LA_OPCODE_ST_D);
+                          FT_LA_ST_TARGET);
         ft_emit_cpu_env_ptr(&out, la_a0);
         ft_emit_host_call(&out, (void *)helper_fwait, 1u << 0);
         ft_emit_helper_epilogue(&out);
@@ -270,7 +347,7 @@ static int ft_emit_nop_template(const FastTemplateFields *fields, TranslationBlo
     if (fields->id == dt_X86_INS_BOUND) {
         return ft_emit_latu_bound(fields, pc, code);
     }
-    /* Legacy LATU rejects FSETPM in both hard- and soft-FPU modes. */
+    /* DB E4 is a no-op on modern x86; LOCK must still be rejected. */
     if (fields->id == dt_X86_INS_FSETPM) {
         return 0;
     }
