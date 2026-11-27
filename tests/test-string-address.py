@@ -6,6 +6,8 @@ root=Path(__file__).resolve().parents[1]
 s=(root/'src/emitter/fast_translator/emit-string.inc.c').read_text()
 helpers=s[s.index('static bool ft_string_is_movs'):s.index('static bool ft_emit_string_step')]
 body=s[s.index('static bool ft_emit_string_body'):s.index('static int ft_emit_string_template')]
+core=(root/'src/emitter/fast_translator/emit-core.inc.c').read_text()
+segment_sum=core[core.index('static inline void ft_emit_segment_sum('):core.index('static inline int ft_gpr(')]
 ids=['MOVSB','MOVSW','MOVSD','MOVSQ','STOSB','STOSW','STOSD','STOSQ','LODSB','LODSW','LODSD','LODSQ','CMPSB','CMPSW','CMPSD','CMPSQ','SCASB','SCASW','SCASD','SCASQ']
 header=r"""
 #include <assert.h>
@@ -16,7 +18,7 @@ header=r"""
 #include <string.h>
 enum {es_index,cs_index,ss_index,ds_index,fs_index,gs_index};
 enum {rax_index=0,rsi_index=6,rdi_index=7,la_t0=12,la_t1=13,la_t2=14,la_t3=15,la_t4=16,la_zero=31};
-enum {HF_CS64_MASK=128, FT_LA_OPCODE_LD_D=1, FT_LA_OPCODE_X86SUB_B,FT_LA_OPCODE_X86SUB_H,FT_LA_OPCODE_X86SUB_W,FT_LA_OPCODE_X86SUB_D};
+enum {HF_CS64_MASK=128, FT_LA_OPCODE_LD_D=1, FT_LA_LD_TARGET=FT_LA_OPCODE_LD_D, FT_LA_OPCODE_X86SUB_B,FT_LA_OPCODE_X86SUB_H,FT_LA_OPCODE_X86SUB_W,FT_LA_OPCODE_X86SUB_D};
 typedef struct {struct {uint64_t base;} segs[6];} CPUX86State;
 typedef struct {int id,segment,address;bool addr32,skip_flags;} FastTemplateFields;
 typedef struct {unsigned flags;} TranslationBlock;
@@ -61,7 +63,7 @@ int main(void){unsigned n=0;
   unsigned dest=2048+align+(direct?0:env.segs[es_index].base);
   uint64_t sv=0,dv=0,acc=r[rax_index];memcpy(&sv,expected+source,width);memcpy(&dv,expected+dest,width);
   if(k<2)memcpy(expected+dest,&sv,width);if(k==3)memcpy(expected+dest,&acc,width);
-  assert(ft_emit_string_body(&out,&f,width,nulltb?NULL:&tb));
+  assert(ft_emit_string_body(&out,&f,width,nulltb?NULL:&tb,false,false));
   assert(!memcmp(mem,expected,sizeof(mem)));assert(r[rsi_index]==128+align&&r[rdi_index]==2048+align);
   assert(r[rax_index]==(k==2?sv:acc));
   if(k==4||k==5){assert(r[la_t0]==((k==4?sv:acc)^dv));if(!skip)assert(subop&&sub0==(k==4?sv:acc)&&sub1==dv);else assert(!subop);}
@@ -72,6 +74,6 @@ int main(void){unsigned n=0;
 }
 """
 with tempfile.TemporaryDirectory() as d:
- c=Path(d)/'test.c';c.write_text(header+helpers+body+main)
- for label,flags in [('lats',['-DCONFIG_SOFTMMU=1','-DEXPECT_LATS=1']),('latu',['-DCONFIG_SOFTMMU=1','-DQUICKTRANS_LATU=1','-DEXPECT_LATS=0']),('user',['-DEXPECT_LATS=0'])]:
-  exe=Path(d)/label;subprocess.run([os.environ.get('CC','cc'),'-std=c99','-O2','-Werror','-fsanitize=undefined',*flags,str(c),'-o',str(exe)],check=True);subprocess.run([str(exe)],check=True)
+ c=Path(d)/'test.c';c.write_text(header+segment_sum+helpers+body+main)
+ for label,flags in [('lats',['-DCONFIG_SOFTMMU=1','-DEXPECT_LATS=1']),('latu',['-DCONFIG_SOFTMMU=1','-DQUICKTRANS_LATU=1','-DEXPECT_LATS=1']),('user',['-DEXPECT_LATS=0'])]:
+  exe=Path(d)/label;subprocess.run([os.environ.get('CC','cc'),'-std=c99','-O2','-Werror','-fsanitize=undefined','-fsanitize-undefined-trap-on-error',*flags,str(c),'-o',str(exe)],check=True);subprocess.run([str(exe)],check=True)
