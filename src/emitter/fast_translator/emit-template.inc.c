@@ -1127,6 +1127,31 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
             return 0;
         }
         result = is16 ? la_t2 : ft_gpr(dst);
+#if defined(QUICKTRANS_LATU_I386) || defined(QUICKTRANS_LATU)
+        if (fields->addr16) {
+            if (!ft_emit_addr16(&out, fields, la_t0, false)) {
+                return 0;
+            }
+            if (is16) {
+                FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(dst), la_t0, 15, 0);
+            } else {
+                FT_LA_OR_EMIT(&out, ft_gpr(dst), la_t0, la_zero);
+            }
+            break;
+        }
+#endif
+
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        if (is16 && fields->modrm_mod == 0 && fields->modrm_rm != 4 &&
+            fields->modrm_rm != 5) {
+            int base = ft_modrm_rm_index(fields);
+            if (base >= GPR_NUM) {
+                return 0;
+            }
+            FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(dst), ft_gpr(base), 15, 0);
+            break;
+        }
+#endif
 
         if (fields->modrm_mod == 0 && fields->modrm_rm == 4 &&
             !ft_sib_has_index(fields) && (fields->sib & 7) == 5) {
@@ -1148,14 +1173,23 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
         if (fields->modrm_mod == 0 && fields->modrm_rm == 5) {
             target = fields->addr32 ? (uint32_t)fields->disp :
                                       pc + fields->size + fields->disp;
+#ifdef QUICKTRANS_LATU
+            /* Materialize the already zero-extended architectural value. */
+            if (!is16) {
+                target = (uint32_t)target;
+            }
+#endif
             if (!ft_emit_guest_addr(&out, result, target)) {
                 return 0;
             }
             if (is16) {
                 FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(dst), result, 15, 0);
-            } else {
+            }
+#ifndef QUICKTRANS_LATU
+            else {
                 FT_LA_BSTRPICK_D_EMIT(&out, result, result, 31, 0);
             }
+#endif
             break;
         }
 
@@ -1200,6 +1234,18 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
                 }
                 break;
             }
+#ifdef QUICKTRANS_LATU
+            else {
+                if (!ft_emit_lea_index_disp(&out, result, ft_gpr(index),
+                                            scale, fields->disp, !is16)) {
+                    return 0;
+                }
+                if (is16) {
+                    FT_LA_BSTRINS_D_EMIT(&out, ft_gpr(dst), result, 15, 0);
+                }
+                break;
+            }
+#endif
 #endif
             if (scale) {
                 FT_LA_SLLI_D_EMIT(&out, la_t0, ft_gpr(index),
@@ -3563,15 +3609,15 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
             if (src >= XMM_NUM) {
                 return 0;
             }
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_LATX_AVX_OPT)
+            if (option_enable_lasx) {
+                FT_LA_XVPICKVE_D_EMIT(&out, ft_xmm(dst), ft_xmm(src), 0);
+                break;
+            }
+#endif
             if (dst == src) {
                 FT_LA_VINSGR2VR_D_EMIT(&out, ft_xmm(dst), la_zero, 1);
             } else {
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_LATX_AVX_OPT)
-                if (option_enable_lasx) {
-                    FT_LA_XVPICKVE_D_EMIT(&out, ft_xmm(dst), ft_xmm(src), 0);
-                    break;
-                }
-#endif
                 FT_LA_VANDI_B_EMIT(&out, ft_xmm(dst), ft_xmm(dst), 0);
                 FT_LA_VEXTRINS_D_EMIT(&out, ft_xmm(dst), ft_xmm(src), 0);
             }
@@ -3633,15 +3679,15 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
             if (dst >= XMM_NUM) {
                 return 0;
             }
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_LATX_AVX_OPT)
+            if (option_enable_lasx) {
+                FT_LA_XVPICKVE_D_EMIT(&out, ft_xmm(dst), ft_xmm(src), 0);
+                break;
+            }
+#endif
             if (dst == src) {
                 FT_LA_VINSGR2VR_D_EMIT(&out, ft_xmm(dst), la_zero, 1);
             } else {
-#if defined(QUICKTRANS_LATU) && !defined(CONFIG_LATX_AVX_OPT)
-                if (option_enable_lasx) {
-                    FT_LA_XVPICKVE_D_EMIT(&out, ft_xmm(dst), ft_xmm(src), 0);
-                    break;
-                }
-#endif
                 FT_LA_VANDI_B_EMIT(&out, ft_xmm(dst), ft_xmm(dst), 0);
                 FT_LA_VEXTRINS_D_EMIT(&out, ft_xmm(dst), ft_xmm(src), 0);
             }
@@ -3916,6 +3962,17 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
             if (src >= XMM_NUM) {
                 return 0;
             }
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU) && \
+    !defined(CONFIG_LATX_AVX_OPT)
+            FT_LA_VORI_B_EMIT(&out, ft_xmm(dst), ft_xmm(src), 0);
+            break;
+#elif defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && \
+    !defined(CONFIG_SOFTMMU) && !defined(CONFIG_LATX_AVX_OPT)
+            if (dst != src) {
+                FT_LA_VORI_B_EMIT(&out, ft_xmm(dst), ft_xmm(src), 0);
+                break;
+            }
+#endif
             FT_LA_VOR_V_EMIT(&out, ft_xmm(dst), ft_xmm(src),
                              ft_xmm(src));
         } else {
@@ -3943,6 +4000,17 @@ static int emit_template_fields_uncached(const FastTemplateFields *fields,
             if (dst >= XMM_NUM) {
                 return 0;
             }
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU) && \
+    !defined(CONFIG_LATX_AVX_OPT)
+            FT_LA_VORI_B_EMIT(&out, ft_xmm(dst), ft_xmm(src), 0);
+            break;
+#elif defined(QUICKTRANS_LATU) && defined(TARGET_X86_64) && \
+    !defined(CONFIG_SOFTMMU) && !defined(CONFIG_LATX_AVX_OPT)
+            if (dst != src) {
+                FT_LA_VORI_B_EMIT(&out, ft_xmm(dst), ft_xmm(src), 0);
+                break;
+            }
+#endif
             FT_LA_VOR_V_EMIT(&out, ft_xmm(dst), ft_xmm(src),
                              ft_xmm(src));
         } else {
@@ -4883,11 +4951,16 @@ simd_bin_done:
             if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
                 return 0;
             }
+#ifdef QUICKTRANS_LATU
+            int offset = ft_mem_access_offset(fields, addr);
+            if ((offset & 7) == 0 && offset >= -1024 && offset <= 1016) {
+                FT_LA_VSTELM_D_EMIT(&out, ft_xmm(reg), addr, offset / 8, 1);
+                break;
+            }
+#endif
             FT_LA_VPICKVE2GR_DU_EMIT(&out, la_t4, ft_xmm(reg), 1);
 #ifdef QUICKTRANS_LATU
-            /* Match LATU's native-width store, including unaligned accesses. */
-            FT_LA_ST_D_EMIT(&out, la_t4, addr,
-                            ft_mem_access_offset(fields, addr));
+            FT_LA_ST_D_EMIT(&out, la_t4, addr, offset);
 #else
             if (!ft_emit_store_addr64_bytes(&out, addr,
                                             ft_mem_access_offset(fields, addr),
@@ -5222,6 +5295,13 @@ simd_bin_done:
         } else {
             FT_LA_FCMP_COND_S_EMIT(&out, 0, ft_xmm(lhs), rhs, cueq);
         }
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+        /* The load and first comparison still produce their exceptions.
+         * No guest instruction observes the integer flags before replacement. */
+        if (fields->omit_float_eflags) {
+            break;
+        }
+#endif
         if (is_double) {
             FT_LA_FCMP_COND_D_EMIT(&out, 2, ft_xmm(lhs), rhs, cult);
         } else {
@@ -5231,7 +5311,11 @@ simd_bin_done:
         FT_LA_MOVCF2GR_EMIT(&out, lt, 2);
         FT_LA_AND_EMIT(&out, unordered, lt, eq);
 #if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
-        if (fields->modrm_mod != 3 && !fields->direct_float_xx &&
+        if (
+#ifndef QUICKTRANS_LATU_I386
+            fields->modrm_mod != 3 &&
+#endif
+            !fields->direct_float_xx &&
             fields->direct_branch_kind == FT_DIRECT_BRANCH_NONE) {
             FT_LA_BSTRINS_W_EMIT(&out, lt, eq, 6, 6);
             FT_LA_BSTRINS_W_EMIT(&out, lt, unordered, 2, 2);
@@ -5244,19 +5328,28 @@ simd_bin_done:
         FT_LA_BSTRINS_W_EMIT(&out, flags, unordered, 2, 2);
         FT_LA_X86MTFLAG_EMIT(&out, flags, 0x3f);
         if (fields->direct_float_xx) {
-#ifdef CONFIG_SOFTMMU
             /* EQ/NE and B/AE can reuse the comparisons above. BE/A need
              * unordered-or-less-or-equal after the guest flags are saved. */
             if (fields->direct_branch_kind == FT_DIRECT_BRANCH_LEU ||
                 fields->direct_branch_kind == FT_DIRECT_BRANCH_GTU) {
                 int cond = FCMP_COND_CULE + (qnan ? 1 : 0);
 
+                int a = ft_xmm(lhs), b = rhs;
+#ifndef CONFIG_SOFTMMU
+                if (fields->direct_branch_kind == FT_DIRECT_BRANCH_GTU) {
+                    /* LATU implements JA and SETA with ordered rhs < lhs. */
+                    a = rhs;
+                    b = ft_xmm(lhs);
+                    cond = FCMP_COND_CLT + (qnan ? 1 : 0);
+                }
+#endif
                 if (is_double) {
-                    FT_LA_FCMP_COND_D_EMIT(&out, 0, ft_xmm(lhs), rhs, cond);
+                    FT_LA_FCMP_COND_D_EMIT(&out, 0, a, b, cond);
                 } else {
-                    FT_LA_FCMP_COND_S_EMIT(&out, 0, ft_xmm(lhs), rhs, cond);
+                    FT_LA_FCMP_COND_S_EMIT(&out, 0, a, b, cond);
                 }
             }
+#ifdef CONFIG_SOFTMMU
             if (fields->pattern_inputs == FT_PATTERN_SAVE_FCC &&
                 fields->direct_branch_kind != FT_DIRECT_BRANCH_ALWAYS &&
                 fields->direct_branch_kind != FT_DIRECT_BRANCH_NEVER) {
@@ -5264,31 +5357,7 @@ simd_bin_done:
                 FT_LA_MOVCF2GR_EMIT(&out, la_a3, ft_float_branch_fcc(fields->direct_branch_kind));
                 FT_LA_ST_D_EMIT(&out, la_a3, la_a0, 0);
             }
-#else
-            return 0;
 #endif
-        } else if (fields->direct_branch_kind != FT_DIRECT_BRANCH_NONE) {
-            switch (fields->direct_branch_kind) {
-            case FT_DIRECT_BRANCH_EQ: break;
-            case FT_DIRECT_BRANCH_NE: FT_LA_XORI_EMIT(&out, unordered, eq, 1); break;
-            case FT_DIRECT_BRANCH_LTU: FT_LA_OR_EMIT(&out, unordered, lt, la_zero); break;
-            case FT_DIRECT_BRANCH_GEU: FT_LA_XORI_EMIT(&out, unordered, lt, 1); break;
-            case FT_DIRECT_BRANCH_LEU: FT_LA_OR_EMIT(&out, unordered, lt, eq); break;
-            case FT_DIRECT_BRANCH_GTU:
-                FT_LA_OR_EMIT(&out, unordered, lt, eq);
-                FT_LA_XORI_EMIT(&out, unordered, unordered, 1);
-                break;
-            case FT_DIRECT_BRANCH_BIT_SET: break;
-            case FT_DIRECT_BRANCH_BIT_CLEAR: FT_LA_XORI_EMIT(&out, unordered, unordered, 1); break;
-            default: return 0;
-            }
-            if (fields->direct_branch_kind == FT_DIRECT_BRANCH_EQ) {
-                FT_LA_OR_EMIT(&out, unordered, eq, la_zero);
-            }
-#ifdef CONFIG_SOFTMMU
-            FT_LA_OR_EMIT(&out, la_a4, unordered, la_zero);
-#endif
-            break;
         }
         break;
     }

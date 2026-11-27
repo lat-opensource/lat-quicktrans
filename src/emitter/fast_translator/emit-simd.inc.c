@@ -58,8 +58,14 @@ static int ft_emit_pextrw_sse41_rm16_xmm_imm8_template(
         FT_LA_VPICKVE2GR_HU_EMIT(&out, ft_gpr(dst), ft_xmm(src),
                                  fields->imm & 7);
     } else {
-        FT_LA_VPICKVE2GR_HU_EMIT(&out, la_t4, ft_xmm(src), fields->imm & 7);
-        if (!ft_emit_store_rm16(&out, fields, pc, la_t4)) {
+#ifdef QUICKTRANS_LATU_I386
+        /* Address generation preserves t3 for a pending store. */
+        const int value = la_t3;
+#else
+        const int value = la_t4;
+#endif
+        FT_LA_VPICKVE2GR_HU_EMIT(&out, value, ft_xmm(src), fields->imm & 7);
+        if (!ft_emit_store_rm16(&out, fields, pc, value)) {
             return 0;
         }
     }
@@ -114,6 +120,10 @@ static int ft_emit_pinsrw_mmx_rm16_imm8_template(
         return 0;
     }
 
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* A fault while fetching the source must preserve the previous mode. */
+    ft_emit_enter_mmx(&out);
+#endif
     /* REX.W is ignored, but REX.X/B were used while decoding the address. */
     FT_LA_VINSGR2VR_H_EMIT(&out, ft_mmx(dst), src, fields->imm & 3);
     return out - code;
@@ -505,6 +515,13 @@ static bool ft_emit_xmmm_low_src(uint32_t **out,
 
 static void ft_emit_blendps(uint32_t **out, int dst, int src, int imm)
 {
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
+    !defined(CONFIG_LATX_AVX_OPT)
+    if ((imm & 0xf) == 0xf) {
+        FT_LA_VAND_V_EMIT(out, dst, src, src);
+        return;
+    }
+#endif
     if (imm & 0x1) {
         FT_LA_VEXTRINS_W_EMIT(out, dst, src, 0x00);
     }
@@ -521,6 +538,13 @@ static void ft_emit_blendps(uint32_t **out, int dst, int src, int imm)
 
 static void ft_emit_blendpd(uint32_t **out, int dst, int src, int imm)
 {
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
+    !defined(CONFIG_LATX_AVX_OPT)
+    if ((imm & 0x3) == 0x3) {
+        FT_LA_VAND_V_EMIT(out, dst, src, src);
+        return;
+    }
+#endif
     if (imm & 0x1) {
         FT_LA_VEXTRINS_D_EMIT(out, dst, src, 0x00);
     }
@@ -751,7 +775,6 @@ static int ft_emit_pshufb_mmx_template(const FastTemplateFields *fields,
     int src;
     int zero = ft_vscratch + 1;
     int control = ft_vscratch + 2;
-    int high = ft_vscratch + 3;
 
     (void)tb;
 
@@ -760,11 +783,23 @@ static int ft_emit_pshufb_mmx_template(const FastTemplateFields *fields,
         !ft_emit_mmxm64_src(&out, fields, pc, &src)) {
         return 0;
     }
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* A fault while fetching the source must preserve the previous mode. */
+    ft_emit_enter_mmx(&out);
+#endif
     FT_LA_VREPLGR2VR_D_EMIT(&out, zero, la_zero);
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* After masking, signed lanes are either 0..7 or -128..-121.
+     * Clamp negative lanes to -1 so VSHUF.B selects the zero table. */
+    FT_LA_VANDI_B_EMIT(&out, control, src, 0x87);
+    FT_LA_VMAXI_B_EMIT(&out, control, control, -1);
+#else
+    int high = ft_vscratch + 3;
     FT_LA_VANDI_B_EMIT(&out, control, src, 0x07);
     FT_LA_VANDI_B_EMIT(&out, high, src, 0x80);
     FT_LA_VSRLI_B_EMIT(&out, high, high, 3);
     FT_LA_VADD_B_EMIT(&out, control, control, high);
+#endif
     FT_LA_VSHUF_B_EMIT(&out, ft_mmx(dst), zero, ft_mmx(dst), control);
     return out - code;
 }
@@ -836,9 +871,19 @@ static int ft_emit_simd_madd_mmx_template(const FastTemplateFields *fields,
     return out - code;
 }
 
-static int ft_emit_simd_bin_mmx_template(const FastTemplateFields *fields,
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+static bool ft_is_mmx_pabs(const FastTemplateFields *fields)
+{
+    return fields->kind == FT_SIMD_BIN_MMX_MMXM64 &&
+           (fields->id == dt_X86_INS_PABSB || fields->id == dt_X86_INS_PABSW ||
+            fields->id == dt_X86_INS_PABSD);
+}
+#endif
+
+static int ft_emit_simd_bin_mmx_body(const FastTemplateFields *fields,
                                          TranslationBlock *tb,
-                                         target_ulong pc, uint32_t *code)
+                                         target_ulong pc, uint32_t *code,
+                                         bool enter_mode)
 {
     uint32_t *out = code;
     int dst = fields->modrm_reg;
@@ -850,6 +895,14 @@ static int ft_emit_simd_bin_mmx_template(const FastTemplateFields *fields,
         !ft_emit_mmxm64_src(&out, fields, pc, &src)) {
         return 0;
     }
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* A failed source load leaves the incoming x87/MMX mode intact. */
+    if (enter_mode) {
+        ft_emit_enter_mmx(&out);
+    }
+#else
+    (void)enter_mode;
+#endif
     switch (fields->id) {
     case dt_X86_INS_PSIGNB:
         FT_LA_VSIGNCOV_B_EMIT(&out, ft_mmx(dst), src, ft_mmx(dst));
@@ -879,6 +932,18 @@ static int ft_emit_simd_bin_mmx_template(const FastTemplateFields *fields,
         return 0;
     }
     return out - code;
+}
+
+static int ft_emit_simd_bin_mmx_template(const FastTemplateFields *fields,
+                                         TranslationBlock *tb,
+                                         target_ulong pc, uint32_t *code)
+{
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    bool enter_mode = ft_is_mmx_pabs(fields);
+#else
+    bool enter_mode = false;
+#endif
+    return ft_emit_simd_bin_mmx_body(fields, tb, pc, code, enter_mode);
 }
 
 static int ft_emit_phadd_sub_template(const FastTemplateFields *fields, TranslationBlock *tb, target_ulong pc, uint32_t *code)
@@ -1066,6 +1131,20 @@ static int ft_emit_movdup_template(const FastTemplateFields *fields, Translation
     if (dst >= XMM_NUM) {
         return 0;
     }
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU) && \
+    !defined(CONFIG_LATX_AVX_OPT) && defined(HWCAP_LOONGARCH_UAL)
+    if (fields->id == dt_X86_INS_MOVDDUP && fields->prefix0 == 0xf2 &&
+        fields->modrm_mod != 3 && fields->disp == 0 &&
+        (qemu_getauxval(AT_HWCAP) & HWCAP_LOONGARCH_UAL)) {
+        int addr;
+
+        if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+            return 0;
+        }
+        FT_LA_VLDREPL_D_EMIT(&out, ft_xmm(dst), addr, 0);
+        return out - code;
+    }
+#endif
     if (!ft_emit_xmmm_low_src(&out, fields, pc,
                                 fields->id == dt_X86_INS_MOVDDUP ? 8 : 16,
                                 &src)) {
@@ -1198,6 +1277,77 @@ static int ft_emit_pmovx_template(const FastTemplateFields *fields, TranslationB
     uint32_t *out = code;
     int dst = ft_modrm_reg_index(fields);
     int src;
+#if defined(QUICKTRANS_LATU) && !defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_LATX_AVX_OPT)
+    if (fields->id == dt_X86_INS_PMOVSXWD && tb &&
+        (tb->flags & HF_CS64_MASK)) {
+        int addr;
+        int offset;
+        int base;
+
+        if (dst >= XMM_NUM || fields->prefix2 != dt_X86_PREFIX_OPSIZE) {
+            return 0;
+        }
+        if (fields->modrm_mod == 3) {
+            int rm = ft_modrm_rm_index(fields);
+            if (rm >= XMM_NUM) {
+                return 0;
+            }
+            src = ft_xmm(rm);
+        } else {
+            offset = ft_simm12_field((uint32_t)fields->disp);
+            int64_t high = (int64_t)fields->disp - offset;
+            if (!fields->addr32 && fields->segment < 0 && high <= INT32_MAX &&
+                ft_base_from_modrm_sib_with_index(fields, &base)) {
+                addr = ft_gpr(base);
+                if (fields->modrm_rm == 4 && ft_sib_has_index(fields)) {
+                    int index = ft_sib_index_index(fields);
+                    int scale = ft_sib_scale(fields);
+                    if (index >= GPR_NUM) {
+                        return 0;
+                    }
+                    if (scale) {
+                        FT_LA_ALSL_D_EMIT(&out, ft_addr_scratch0(), ft_gpr(index),
+                                          addr, scale - 1);
+                    } else {
+                        FT_LA_ADD_D_EMIT(&out, ft_addr_scratch0(), ft_gpr(index),
+                                         addr);
+                    }
+                    addr = ft_addr_scratch0();
+                }
+                if (high) {
+                    FT_LA_LU12I_W_EMIT(&out, ft_addr_scratch1(),
+                                      ft_simm20_field((uint32_t)high >> 12));
+                    FT_LA_ADD_D_EMIT(&out, ft_addr_scratch0(), addr,
+                                     ft_addr_scratch1());
+                    addr = ft_addr_scratch0();
+                }
+#if defined(FT_HAS_USER_RIP_LOAD)
+            } else if (ft_rip_relative_mem(fields)) {
+                target_ulong target = pc + fields->size + fields->disp;
+
+                addr = ft_addr_scratch0();
+                offset = ft_simm12_field(target);
+                if (!ft_emit_guest_addr(&out, addr, target - offset)) {
+                    return 0;
+                }
+#endif
+            } else {
+                if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+                    return 0;
+                }
+                offset = ft_mem_access_offset(fields, addr);
+            }
+            FT_LA_FLD_D_EMIT(&out, ft_vscratch, addr, offset);
+            src = ft_vscratch;
+        }
+        if (option_enable_lasx) {
+            FT_LA_VEXT2XV_W_H_EMIT(&out, ft_xmm(dst), src);
+        } else {
+            FT_LA_VSLLWIL_W_H_EMIT(&out, ft_xmm(dst), src, 0);
+        }
+        return out - code;
+    }
+#endif
     int bytes = ft_pmovx_src_bytes(fields->id);
 
     (void)tb;
@@ -1357,6 +1507,17 @@ static int ft_emit_ptest_template(const FastTemplateFields *fields, TranslationB
         return 0;
     }
 
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* Gather CF and ZF and replace all six arithmetic flags once. */
+    FT_LA_VAND_V_EMIT(&out, temp, src, ft_xmm(dst));
+    FT_LA_VANDN_V_EMIT(&out, ft_vscratch + 2, ft_xmm(dst), src);
+    FT_LA_VSETEQZ_V_EMIT(&out, 0, temp);
+    FT_LA_VSETEQZ_V_EMIT(&out, 2, ft_vscratch + 2);
+    FT_LA_MOVCF2GR_EMIT(&out, la_t1, 0);
+    FT_LA_MOVCF2GR_EMIT(&out, la_t2, 2);
+    FT_LA_BSTRINS_W_EMIT(&out, la_t2, la_t1, 6, 6);
+    FT_LA_X86MTFLAG_EMIT(&out, la_t2, 0x3f);
+#else
 #ifdef QUICKTRANS_LATU
     /* Match legacy's one constant for both conditional flag updates. */
     FT_LA_ORI_EMIT(&out, la_t4, la_zero, 0xfff);
@@ -1381,6 +1542,7 @@ static int ft_emit_ptest_template(const FastTemplateFields *fields, TranslationB
     FT_LA_ORI_EMIT(&out, la_t4, la_zero, 0xfff);
 #endif
     FT_LA_X86MTFLAG_EMIT(&out, la_t4, CF_USEDEF_BIT);
+#endif
     return (out - code);
 }
 
@@ -1504,12 +1666,26 @@ static int ft_emit_pshufw_template(const FastTemplateFields *fields, Translation
         src = ft_mmx(src);
     } else {
         int addr;
+        int offset;
 
-        if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
-            return 0;
+#if defined(FT_HAS_USER_RIP_LOAD) && !defined(QUICKTRANS_LATU_I386)
+        if (ft_rip_relative_mem(fields)) {
+            target_ulong target = pc + fields->size + fields->disp;
+
+            addr = ft_addr_scratch0();
+            offset = ft_simm12_field(target);
+            if (!ft_emit_guest_addr(&out, addr, target - offset)) {
+                return 0;
+            }
+        } else
+#endif
+        {
+            if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+                return 0;
+            }
+            offset = ft_mem_access_offset(fields, addr);
         }
-        FT_LA_FLD_D_EMIT(&out, ft_vscratch, addr,
-                         ft_mem_access_offset(fields, addr));
+        FT_LA_FLD_D_EMIT(&out, ft_vscratch, addr, offset);
         src = ft_vscratch;
     }
 
@@ -1875,6 +2051,12 @@ static int ft_emit_pand_mmx_template(const FastTemplateFields *fields,
         src = ft_vscratch;
     }
 
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU)
+    /* A source fault must leave the incoming MMX mode intact. */
+    if (!is_pandn) {
+        ft_emit_enter_mmx(&out);
+    }
+#endif
     if (is_pandn) {
         FT_LA_VANDN_V_EMIT(&out, ft_mmx(dst), ft_mmx(dst), src);
     } else {
@@ -2606,11 +2788,11 @@ static int ft_emit_movq_mmxm64_mmx_template(const FastTemplateFields *fields,
     } else {
         int addr;
 
-        if (!ft_emit_rip_or_mem_addr(&out, fields, pc, &addr)) {
+        if (!ft_emit_mov_mem_addr(&out, fields, pc, &addr)) {
             return 0;
         }
         FT_LA_FST_D_EMIT(&out, ft_mmx(src), addr,
-                         ft_mem_access_offset(fields, addr));
+                         ft_mov_access_offset(fields, pc, addr));
     }
     return (out - code);
 }
@@ -2757,15 +2939,27 @@ static int ft_emit_cvtsi2sx_template(const FastTemplateFields *fields, Translati
     if (fields->prefix0 != (is_double ? 0xf2 : 0xf3) || dst >= XMM_NUM) {
         return 0;
     }
-    if (is_64) {
-        if (!ft_emit_load_rm64(&out, fields, pc, &src)) {
+#if defined(QUICKTRANS_LATU_I386) && !defined(CONFIG_SOFTMMU)
+    if (!is_64 && fields->modrm_mod != 3 && !ft_rip_relative_mem(fields)) {
+        int addr;
+        if (!ft_emit_mem_addr(&out, fields, &addr)) {
             return 0;
         }
-    } else if (!ft_emit_load_rm32(&out, fields, pc, &src)) {
-        return 0;
+        FT_LA_FLD_S_EMIT(&out, ft_vscratch, addr,
+                         ft_mem_access_offset(fields, addr));
+    } else
+#endif
+    {
+        if (is_64) {
+            if (!ft_emit_load_rm64(&out, fields, pc, &src)) {
+                return 0;
+            }
+        } else if (!ft_emit_load_rm32(&out, fields, pc, &src)) {
+            return 0;
+        }
+        FT_LA_MOVGR2FR_D_EMIT(&out, ft_vscratch, src);
     }
 
-    FT_LA_MOVGR2FR_D_EMIT(&out, ft_vscratch, src);
     if (is_double) {
         if (is_64) {
             FT_LA_FFINT_D_L_EMIT(&out, ft_vscratch, ft_vscratch);
@@ -3830,15 +4024,49 @@ static void ft_emit_dpps_lane_select(uint32_t **out, int lhs, int rhs,
                                      int dst, int src, uint8_t imm)
 {
 #ifdef QUICKTRANS_LATU
-    /* A full input mask already has the required lanes and NaN payloads. */
-    if ((imm & 0xf0) == 0xf0) {
+#if !defined(CONFIG_SOFTMMU) && !defined(CONFIG_LATX_AVX_OPT)
+    unsigned omitted = (imm >> 4) ^ 15;
+    if (omitted && !(omitted & (omitted - 1))) {
+        unsigned lane = __builtin_ctz(omitted);
         FT_LA_VOR_V_EMIT(out, lhs, dst, dst);
         FT_LA_VOR_V_EMIT(out, rhs, src, src);
+        FT_LA_VINSGR2VR_W_EMIT(out, lhs, la_zero, lane);
+        FT_LA_VINSGR2VR_W_EMIT(out, rhs, la_zero, lane);
         return;
     }
 #endif
-    FT_LA_VANDI_B_EMIT(out, lhs, lhs, 0);
-    FT_LA_VANDI_B_EMIT(out, rhs, rhs, 0);
+    /* Break scratch dependencies when no result lanes are selected. */
+    if ((imm & 0x0f) == 0) {
+        FT_LA_VXOR_V_EMIT(out, lhs, lhs, lhs);
+        FT_LA_VXOR_V_EMIT(out, rhs, rhs, rhs);
+    } else
+#endif
+    {
+        FT_LA_VANDI_B_EMIT(out, lhs, lhs, 0);
+        FT_LA_VANDI_B_EMIT(out, rhs, rhs, 0);
+    }
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && !defined(CONFIG_LATX_AVX_OPT)
+    /* In each half, insert the selected word or copy both as a doubleword. */
+    const uint32_t low[] = { 0, FT_LA_VEXTRINS_W(0, 0, 0x00),
+                            FT_LA_VEXTRINS_W(0, 0, 0x11),
+                            FT_LA_VEXTRINS_D(0, 0, 0x00) };
+    const uint32_t high[] = { 0, FT_LA_VEXTRINS_W(0, 0, 0x22),
+                             FT_LA_VEXTRINS_W(0, 0, 0x33),
+                             FT_LA_VEXTRINS_D(0, 0, 0x11) };
+    uint32_t left = ft_gpr2_rd_rj(0, lhs, dst);
+    uint32_t right = ft_gpr2_rd_rj(0, rhs, src);
+
+    if (imm & 0x30) {
+        uint32_t insert = low[(imm >> 4) & 3];
+        ft_emit_raw(out, insert | left);
+        ft_emit_raw(out, insert | right);
+    }
+    if (imm & 0xc0) {
+        uint32_t insert = high[imm >> 6];
+        ft_emit_raw(out, insert | left);
+        ft_emit_raw(out, insert | right);
+    }
+#else
     if (imm & 0x10) {
         FT_LA_VEXTRINS_W_EMIT(out, lhs, dst, 0x00);
         FT_LA_VEXTRINS_W_EMIT(out, rhs, src, 0x00);
@@ -3855,21 +4083,23 @@ static void ft_emit_dpps_lane_select(uint32_t **out, int lhs, int rhs,
         FT_LA_VEXTRINS_W_EMIT(out, lhs, dst, 0x33);
         FT_LA_VEXTRINS_W_EMIT(out, rhs, src, 0x33);
     }
+#endif
 }
 
 static void ft_emit_dppd_lane_select(uint32_t **out, int lhs, int rhs,
                                      int dst, int src, uint8_t imm)
 {
 #ifdef QUICKTRANS_LATU
-    /* A full input mask already has the required lanes and NaN payloads. */
-    if ((imm & 0x30) == 0x30) {
-        FT_LA_VOR_V_EMIT(out, lhs, dst, dst);
-        FT_LA_VOR_V_EMIT(out, rhs, src, src);
-        return;
-    }
+    /* Break scratch dependencies when no result lanes are selected. */
+    if ((imm & 0x03) == 0) {
+        FT_LA_VXOR_V_EMIT(out, lhs, lhs, lhs);
+        FT_LA_VXOR_V_EMIT(out, rhs, rhs, rhs);
+    } else
 #endif
-    FT_LA_VANDI_B_EMIT(out, lhs, lhs, 0);
-    FT_LA_VANDI_B_EMIT(out, rhs, rhs, 0);
+    {
+        FT_LA_VANDI_B_EMIT(out, lhs, lhs, 0);
+        FT_LA_VANDI_B_EMIT(out, rhs, rhs, 0);
+    }
     if (imm & 0x10) {
         FT_LA_VEXTRINS_D_EMIT(out, lhs, dst, 0x00);
         FT_LA_VEXTRINS_D_EMIT(out, rhs, src, 0x00);
@@ -3884,6 +4114,23 @@ static void ft_emit_dpps_result_mask(uint32_t **out, int dst, int sum,
                                      uint8_t imm)
 {
 #ifdef QUICKTRANS_LATU
+    unsigned output = imm & 0x0f;
+    if (!output) {
+        FT_LA_VXOR_V_EMIT(out, dst, dst, dst);
+        return;
+    }
+    if (output == 0x07 || output == 0x0b ||
+        output == 0x0d || output == 0x0e) {
+        /* Copy every sum and clear the one excluded word. */
+        FT_LA_VOR_V_EMIT(out, dst, sum, sum);
+        FT_LA_VINSGR2VR_W_EMIT(out, dst, la_zero, __builtin_ctz(output ^ 15));
+        return;
+    }
+    if (output == 0x03 || output == 0x0c) {
+        FT_LA_VXOR_V_EMIT(out, dst, dst, dst);
+        FT_LA_VEXTRINS_D_EMIT(out, dst, sum, output == 0x03 ? 0 : 0x11);
+        return;
+    }
     if ((imm & 0x0f) == 0x0f) {
         FT_LA_VOR_V_EMIT(out, dst, sum, sum);
         return;
@@ -3947,17 +4194,37 @@ static int ft_emit_dp_xmm_template(const FastTemplateFields *fields, Translation
         return 0;
     }
 
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
+    !defined(CONFIG_LATX_AVX_OPT)
+    /* Disabled input lanes contribute +0.0 without accessing their values
+     * or raising FP exceptions. Fetch the memory operand above regardless. */
+    unsigned input_mask = fields->id == dt_X86_INS_DPPD ? 0x30 : 0xf0;
+    if (!(imm & input_mask)) {
+        FT_LA_VANDI_B_EMIT(&out, ft_xmm(dst), ft_xmm(dst), 0);
+        return out - code;
+    }
+#endif
+
     if (fields->id == dt_X86_INS_DPPD) {
 #ifdef QUICKTRANS_LATU
         /* Follow the legacy reduction order: the low product is the first
          * addend, and its sum is broadcast to every selected output lane.
          * Keep all arithmetic and exception checks even for a zero mask. */
-        ft_emit_dppd_lane_select(&out, lhs, rhs, ft_xmm(dst), src, imm);
-        FT_LA_VFMUL_D_EMIT(&out, lhs, lhs, rhs);
+        if ((imm & 0x30) == 0x30) {
+            FT_LA_VFMUL_D_EMIT(&out, lhs, ft_xmm(dst), src);
+        } else {
+            ft_emit_dppd_lane_select(&out, lhs, rhs, ft_xmm(dst), src, imm);
+            FT_LA_VFMUL_D_EMIT(&out, lhs, lhs, rhs);
+        }
         ft_emit_lats_simd_fpe_check(&out, tb, pc);
         FT_LA_VPACKOD_D_EMIT(&out, rhs, lhs, lhs);
-        FT_LA_VPACKEV_D_EMIT(&out, lhs, lhs, lhs);
-        FT_LA_VFADD_D_EMIT(&out, lhs, lhs, rhs);
+        if (imm & 0x03) {
+            FT_LA_VPACKEV_D_EMIT(&out, lhs, lhs, lhs);
+            FT_LA_VFADD_D_EMIT(&out, lhs, lhs, rhs);
+        } else {
+            /* Retain the final sum and its exceptions once. No lane is read back. */
+            FT_LA_FADD_D_EMIT(&out, lhs, lhs, rhs);
+        }
         ft_emit_lats_simd_fpe_check(&out, tb, pc);
         FT_LA_VANDI_B_EMIT(&out, ft_xmm(dst), ft_xmm(dst), 0);
         if (imm & 0x01) {
@@ -4021,8 +4288,34 @@ static int ft_emit_dp_xmm_template(const FastTemplateFields *fields, Translation
 #endif
     /* LATU follows the legacy low-element-first reduction order. */
 
-    ft_emit_dpps_lane_select(&out, lhs, rhs, ft_xmm(dst), src, imm);
-    FT_LA_VFMUL_S_EMIT(&out, lhs, lhs, rhs);
+#ifdef QUICKTRANS_LATU
+#if !defined(CONFIG_SOFTMMU) && !defined(CONFIG_LATX_AVX_OPT)
+    unsigned lanes = imm >> 4;
+    if (lanes && !(lanes & (lanes - 1))) {
+        /* Every addend except this product is positive zero. Keep both
+         * additions for signed zero, rounding and FP exception behavior. */
+        int lane = __builtin_ctz(lanes);
+        FT_LA_VREPLVEI_W_EMIT(&out, lhs, ft_xmm(dst), lane);
+        FT_LA_VREPLVEI_W_EMIT(&out, rhs, src, lane);
+        FT_LA_VFMUL_S_EMIT(&out, lhs, lhs, rhs);
+        ft_emit_lats_simd_fpe_check(&out, tb, pc);
+        FT_LA_VXOR_V_EMIT(&out, rhs, rhs, rhs);
+        FT_LA_VFADD_S_EMIT(&out, lhs, lhs, rhs);
+        ft_emit_lats_simd_fpe_check(&out, tb, pc);
+        FT_LA_VFADD_S_EMIT(&out, lhs, lhs, rhs);
+        ft_emit_lats_simd_fpe_check(&out, tb, pc);
+        ft_emit_dpps_result_mask(&out, ft_xmm(dst), lhs, imm);
+        return out - code;
+    }
+#endif
+    if ((imm & 0xf0) == 0xf0) {
+        FT_LA_VFMUL_S_EMIT(&out, lhs, ft_xmm(dst), src);
+    } else
+#endif
+    {
+        ft_emit_dpps_lane_select(&out, lhs, rhs, ft_xmm(dst), src, imm);
+        FT_LA_VFMUL_S_EMIT(&out, lhs, lhs, rhs);
+    }
     ft_emit_lats_simd_fpe_check(&out, tb, pc);
     FT_LA_VPACKOD_W_EMIT(&out, rhs, lhs, lhs);
     FT_LA_VPACKEV_W_EMIT(&out, lhs, lhs, lhs);
@@ -4040,6 +4333,15 @@ static int ft_emit_dp_xmm_template(const FastTemplateFields *fields, Translation
     }
 #endif
     FT_LA_VPACKOD_D_EMIT(&out, rhs, lhs, lhs);
+#ifdef QUICKTRANS_LATU
+    if (!(imm & 0x0f)) {
+        /* The ordered low-lane sum still raises its normal FP exceptions. */
+        FT_LA_FADD_S_EMIT(&out, lhs, lhs, rhs);
+        ft_emit_lats_simd_fpe_check(&out, tb, pc);
+        ft_emit_dpps_result_mask(&out, ft_xmm(dst), lhs, imm);
+        return out - code;
+    }
+#endif
     FT_LA_VPACKEV_D_EMIT(&out, lhs, lhs, lhs);
 #ifndef QUICKTRANS_LATU
     if (imm & 0xc0) {
@@ -4399,6 +4701,240 @@ static bool ft_emit_sha_helper_src(uint32_t **out,
 #endif
 }
 
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
+    !defined(CONFIG_LATX_AVX_OPT)
+static bool ft_emit_latu_sha1_message(uint32_t **out,
+                                     const FastTemplateFields *fields,
+                                     target_ulong pc, int dst)
+{
+    const int tmp = ft_vscratch + 1;
+    const int rotated = ft_vscratch + 2;
+    const int result = ft_xmm(dst);
+    int src;
+
+    if (!ft_emit_xmmm_src(out, fields, pc, &src)) {
+        return false;
+    }
+    switch (fields->id) {
+    case dt_X86_INS_SHA1NEXTE:
+        /* Add ROL(a[3], 30) to b[3]; copy the other lanes from b. */
+        FT_LA_VROTRI_W_EMIT(out, tmp, result, 2);
+        FT_LA_VADD_W_EMIT(out, tmp, tmp, src);
+        if (result != src) {
+            FT_LA_VOR_V_EMIT(out, result, src, src);
+        }
+        FT_LA_VEXTRINS_W_EMIT(out, result, tmp, 0x33);
+        return true;
+    case dt_X86_INS_SHA1MSG1:
+        /* XOR a with the lanes [b[2], b[3], a[0], a[1]]. */
+        FT_LA_VSHUF4I_W_EMIT(out, tmp, src, 0xee);
+        FT_LA_VEXTRINS_D_EMIT(out, tmp, result, 0x10);
+        FT_LA_VXOR_V_EMIT(out, result, result, tmp);
+        return true;
+    case dt_X86_INS_SHA1MSG2:
+        /* Compute the high lanes before folding the new high word into a[0]. */
+        FT_LA_VBSLL_V_EMIT(out, tmp, src, 4);
+        FT_LA_VXOR_V_EMIT(out, tmp, result, tmp);
+        FT_LA_VROTRI_W_EMIT(out, result, tmp, 31);
+        FT_LA_VSHUF4I_W_EMIT(out, rotated, result, 0xff);
+        FT_LA_VROTRI_W_EMIT(out, rotated, rotated, 31);
+        FT_LA_VXOR_V_EMIT(out, tmp, result, rotated);
+        FT_LA_VEXTRINS_W_EMIT(out, result, tmp, 0x00);
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool ft_emit_latu_sha1_rounds(uint32_t **out,
+                                    const FastTemplateFields *fields,
+                                    target_ulong pc, int dst)
+{
+    static const uint32_t constants[] = {
+        0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6,
+    };
+    const int result = ft_xmm(dst);
+    const int partial = la_a0, term = la_a1, k = la_a7;
+    int a = la_t0, b = la_t1, c = la_t2, d = la_t3, e = la_t4;
+    uint32_t *code = *out;
+    unsigned int function = fields->imm;
+    int src;
+
+    if (function >= ARRAY_SIZE(constants) ||
+        !ft_emit_xmmm_src(&code, fields, pc, &src)) {
+        return false;
+    }
+
+    FT_LA_VPICKVE2GR_W_EMIT(&code, a, result, 3);
+    FT_LA_VPICKVE2GR_W_EMIT(&code, b, result, 2);
+    FT_LA_VPICKVE2GR_W_EMIT(&code, c, result, 1);
+    FT_LA_VPICKVE2GR_W_EMIT(&code, d, result, 0);
+    ft_emit_li32(&code, k, constants[function]);
+    for (int i = 0; i < 4; ++i) {
+        if (function == 0) {
+            /* Choose C or D according to B. */
+            FT_LA_XOR_EMIT(&code, partial, c, d);
+            FT_LA_AND_EMIT(&code, partial, partial, b);
+            FT_LA_XOR_EMIT(&code, partial, partial, d);
+        } else if (function == 2) {
+            FT_LA_AND_EMIT(&code, partial, b, c);
+            FT_LA_OR_EMIT(&code, term, b, c);
+            FT_LA_AND_EMIT(&code, term, term, d);
+            FT_LA_OR_EMIT(&code, partial, partial, term);
+        } else {
+            FT_LA_XOR_EMIT(&code, partial, b, c);
+            FT_LA_XOR_EMIT(&code, partial, partial, d);
+        }
+        FT_LA_ROTRI_W_EMIT(&code, term, a, 27);
+        FT_LA_ADD_W_EMIT(&code, partial, partial, term);
+        FT_LA_VPICKVE2GR_W_EMIT(&code, term, src, 3 - i);
+        FT_LA_ADD_W_EMIT(&code, partial, partial, term);
+        if (i != 0) {
+            FT_LA_ADD_W_EMIT(&code, e, e, k);
+        }
+        FT_LA_ADD_W_EMIT(&code, e, partial, i ? e : k);
+        FT_LA_ROTRI_W_EMIT(&code, b, b, 2);
+
+        /* Rotate the register assignments without moving their contents. */
+        int previous_a = a;
+        a = e;
+        e = d;
+        d = c;
+        c = b;
+        b = previous_a;
+    }
+
+    FT_LA_VINSGR2VR_W_EMIT(&code, result, a, 3);
+    FT_LA_VINSGR2VR_W_EMIT(&code, result, b, 2);
+    FT_LA_VINSGR2VR_W_EMIT(&code, result, c, 1);
+    FT_LA_VINSGR2VR_W_EMIT(&code, result, d, 0);
+    *out = code;
+    return true;
+}
+
+static void ft_emit_sha256_sigma(uint32_t **out, int input, int sum,
+                                int rotate1, int rotate2, int shift)
+{
+    const int tmp = ft_vscratch + 3;
+    FT_LA_VROTRI_W_EMIT(out, sum, input, rotate1);
+    FT_LA_VROTRI_W_EMIT(out, tmp, input, rotate2);
+    FT_LA_VXOR_V_EMIT(out, sum, sum, tmp);
+    FT_LA_VSRLI_W_EMIT(out, tmp, input, shift);
+    FT_LA_VXOR_V_EMIT(out, sum, sum, tmp);
+}
+
+static bool ft_emit_latu_sha256_message(uint32_t **out,
+                                       const FastTemplateFields *fields,
+                                       target_ulong pc, int dst)
+{
+    const int lanes = ft_vscratch + 1;
+    const int sum = ft_vscratch + 2;
+    const int result = ft_xmm(dst);
+    int src;
+
+    if (!ft_emit_xmmm_src(out, fields, pc, &src)) {
+        return false;
+    }
+
+    if (fields->id == dt_X86_INS_SHA256MSG1) {
+        /* Add sigma0 of [a1, a2, a3, b0] to the original a. */
+        FT_LA_VSHUF4I_W_EMIT(out, lanes, result, 0x39);
+        if (src != result) {
+            FT_LA_VEXTRINS_W_EMIT(out, lanes, src, 0x30);
+        }
+        ft_emit_sha256_sigma(out, lanes, sum, 7, 18, 3);
+        FT_LA_VADD_W_EMIT(out, result, result, sum);
+    } else {
+        /* The high words depend on the two newly computed low words. */
+        ft_emit_sha256_sigma(out, src, sum, 17, 19, 10);
+        FT_LA_VBSRL_V_EMIT(out, lanes, sum, 8);
+        FT_LA_VADD_W_EMIT(out, result, result, lanes);
+        ft_emit_sha256_sigma(out, result, sum, 17, 19, 10);
+        FT_LA_VBSLL_V_EMIT(out, lanes, sum, 8);
+        FT_LA_VADD_W_EMIT(out, result, result, lanes);
+    }
+    return true;
+}
+
+static inline __attribute__((always_inline)) uint32_t *ft_emit_sha256_round(
+    uint32_t *code, int state, int previous, int message_lane, int result)
+{
+    const int sum = ft_vscratch + 2;
+    const int tmp = ft_vscratch + 3;
+    const int sigma0 = ft_vscratch + 4;
+    const int peers = ft_vscratch + 5;
+    const int older = ft_vscratch + 6;
+
+    /*
+     * state is [F, E, B, A] and previous is [H, G, D, C].
+     * Compute Ch and Sigma1 in lane 1, Maj and Sigma0 in lane 3.
+     */
+    FT_LA_VSHUF4I_W_EMIT(&code, result, state, 0xf5);
+    FT_LA_VROTRI_W_EMIT(&code, sigma0, result, 2);
+    FT_LA_VROTRI_W_EMIT(&code, tmp, result, 13);
+    FT_LA_VXOR_V_EMIT(&code, sigma0, sigma0, tmp);
+    FT_LA_VROTRI_W_EMIT(&code, tmp, result, 22);
+    FT_LA_VXOR_V_EMIT(&code, sigma0, sigma0, tmp);
+
+    FT_LA_VROTRI_W_EMIT(&code, sum, result, 6);
+    FT_LA_VROTRI_W_EMIT(&code, tmp, result, 11);
+    FT_LA_VXOR_V_EMIT(&code, sum, sum, tmp);
+    FT_LA_VROTRI_W_EMIT(&code, tmp, result, 25);
+    FT_LA_VXOR_V_EMIT(&code, sum, sum, tmp);
+    FT_LA_VEXTRINS_W_EMIT(&code, sum, sigma0, 0x33);
+
+    FT_LA_VSHUF4I_W_EMIT(&code, peers, state, 0xa0);
+    FT_LA_VSHUF4I_W_EMIT(&code, older, previous, 0xf5);
+    /* Ch selects F/G with E. Maj selects A/C with B XOR C. */
+    FT_LA_VXOR_V_EMIT(&code, tmp, peers, older);
+    FT_LA_VEXTRINS_W_EMIT(&code, tmp, result, 0x11);
+    FT_LA_VEXTRINS_W_EMIT(&code, peers, result, 0x33);
+    FT_LA_VBITSEL_V_EMIT(&code, tmp, older, peers, tmp);
+    FT_LA_VADD_W_EMIT(&code, sum, sum, tmp);
+
+    /* t = Sigma1 + Ch + H + W[k]; E' = t + D; A' = t + Sigma0 + Maj. */
+    FT_LA_VSHUF4I_W_EMIT(&code, tmp, previous, 0x00);
+    FT_LA_VADD_W_EMIT(&code, tmp, tmp, sum);
+    FT_LA_VSHUF4I_W_EMIT(&code, peers, ft_xmm(0), message_lane ? 0x55 : 0x00);
+    FT_LA_VADD_W_EMIT(&code, tmp, tmp, peers);
+    FT_LA_VSHUF4I_W_EMIT(&code, tmp, tmp, 0x55);
+    FT_LA_VEXTRINS_W_EMIT(&code, sum, previous, 0x12);
+    FT_LA_VADD_W_EMIT(&code, sum, sum, tmp);
+
+    /* Result is [E, E', A, A'], the state input to the next round. */
+    FT_LA_VEXTRINS_W_EMIT(&code, result, sum, 0x11);
+    FT_LA_VEXTRINS_W_EMIT(&code, result, sum, 0x33);
+    return code;
+}
+
+static bool ft_emit_latu_sha256_rounds(uint32_t **out,
+                                      const FastTemplateFields *fields,
+                                      target_ulong pc, int dst)
+{
+    const int state = ft_vscratch + 1;
+    const int previous = ft_vscratch + 7;
+    const int result = ft_xmm(dst);
+    uint32_t *code = *out;
+    int src;
+
+    if (!ft_emit_xmmm_src(&code, fields, pc, &src)) {
+        return false;
+    }
+    code = ft_emit_sha256_round(code, src, result, 0, state);
+
+    /* The second round uses [G, F, C, B] as its previous state. */
+    FT_LA_VSHUF4I_W_EMIT(&code, previous, result, 0xf5);
+    FT_LA_VEXTRINS_W_EMIT(&code, previous, src, 0x10);
+    FT_LA_VEXTRINS_W_EMIT(&code, previous, src, 0x32);
+    code = ft_emit_sha256_round(code, state, previous, 1, ft_vscratch);
+
+    /* Keep the destination intact until both lanes of XMM0 have been read. */
+    FT_LA_VOR_V_EMIT(&code, result, ft_vscratch, ft_vscratch);
+    *out = code;
+    return true;
+}
+#endif
+
 static int ft_emit_sha_template(const FastTemplateFields *fields,
                                 TranslationBlock *tb, target_ulong pc,
                                 uint32_t *code)
@@ -4409,16 +4945,38 @@ static int ft_emit_sha_template(const FastTemplateFields *fields,
 
     (void)tb;
 
-    if (fields->prefix0 != 0 || fields->prefix2 != 0 || dst >= XMM_NUM ||
-        !ft_sha_helper(fields->id, fields->imm, &func) ||
+    if (fields->prefix0 != 0 || fields->prefix2 != 0 || dst >= XMM_NUM) {
+        return 0;
+    }
+#if defined(QUICKTRANS_LATU) && !defined(CONFIG_SOFTMMU) && \
+    !defined(CONFIG_LATX_AVX_OPT)
+    switch (fields->id) {
+    case dt_X86_INS_SHA1NEXTE:
+    case dt_X86_INS_SHA1MSG1:
+    case dt_X86_INS_SHA1MSG2:
+        return ft_emit_latu_sha1_message(&out, fields, pc, dst) ? out - code : 0;
+    case dt_X86_INS_SHA1RNDS4:
+        return ft_emit_latu_sha1_rounds(&out, fields, pc, dst) ? out - code : 0;
+    case dt_X86_INS_SHA256MSG1:
+    case dt_X86_INS_SHA256MSG2:
+        return ft_emit_latu_sha256_message(&out, fields, pc, dst) ? out - code : 0;
+    case dt_X86_INS_SHA256RNDS2:
+        return ft_emit_latu_sha256_rounds(&out, fields, pc, dst) ? out - code : 0;
+    default:
+        break;
+    }
+#endif
+    if (!ft_sha_helper(fields->id, fields->imm, &func) ||
         !ft_emit_sha_helper_src(&out, fields, pc, dst, func)) {
         return 0;
     }
     return out - code;
 }
 
-#ifndef QUICKTRANS_LATU
 #include "crypto/aes.h"
+
+#if !defined(QUICKTRANS_LATU) || \
+    (!defined(CONFIG_SOFTMMU) && !defined(CONFIG_LATX_AVX_OPT))
 
 static void ft_emit_aes_table(uint32_t **out, int reg, const void *table)
 {

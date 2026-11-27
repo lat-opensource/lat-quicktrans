@@ -2757,6 +2757,17 @@ static void ft_emit_xmms_env(uint32_t **out, bool restore)
             base_reg = scratch;
             base_offset = offset;
         }
+#if defined(QUICKTRANS_LATU_I386) && defined(CONFIG_LATX_AVX_OPT)
+        /* Helper calls must keep the upper YMM lanes live across i386 TBs. */
+        if (option_enable_lasx) {
+            if (restore) {
+                FT_LA_XVLD_EMIT(out, ft_xmm(i), base_reg, offset - base_offset);
+            } else {
+                FT_LA_XVST_EMIT(out, ft_xmm(i), base_reg, offset - base_offset);
+            }
+            continue;
+        }
+#endif
         if (restore) {
             FT_LA_VLD_EMIT(out, ft_xmm(i), base_reg, offset - base_offset);
         } else {
