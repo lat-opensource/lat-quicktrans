@@ -900,6 +900,32 @@ static bool ft_emit_locked_btx(uint32_t **out,
                           bit_value & (width - 1));
     }
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (fields->atomic_no_barrier) {
+        ft_serial_lock_load(out, width, la_t3, addr);
+        FT_LA_ORI_EMIT(out, la_t2, la_zero, 1);
+        FT_LA_SLL_D_EMIT(out, la_t2, la_t2, la_t0);
+        if (ext == 6) {
+            FT_LA_NOR_EMIT(out, la_t2, la_t2, la_zero);
+        }
+        uint32_t op = ext == 5 ? FT_LA_OPCODE_OR :
+                      ext == 6 ? FT_LA_OPCODE_AND : FT_LA_OPCODE_XOR;
+        ft_emit_raw(out, ft_gpr3(op, la_t2, la_t3, la_t2));
+        ft_serial_lock_store(out, width, la_t2, addr);
+        ft_emit_btx_cf(out, fields, la_t3, la_t0, width);
+        return true;
+    }
+    FT_LA_OR_EMIT(out, la_t1, la_t0, la_zero);
+    FT_LA_ORI_EMIT(out, la_t2, la_zero, 1);
+    FT_LA_SLL_D_EMIT(out, la_t2, la_t2, la_t1);
+    if (ext == 6) {
+        FT_LA_NOR_EMIT(out, la_t2, la_t2, la_zero);
+    }
+    ft_emit_lock_update(out, fields, width, ext == 5 ? FT_LOCK_OR :
+                        ext == 6 ? FT_LOCK_AND : FT_LOCK_XOR);
+    ft_emit_btx_cf(out, fields, la_t3, la_t1, width);
+    return true;
+#endif
     /* Use one aligned 64-bit CAS, as the legacy LL/SC path does. */
     FT_LA_ANDI_EMIT(out, la_t3, addr, 7);
     FT_LA_BSTRINS_D_EMIT(out, addr, la_zero, 2, 0);

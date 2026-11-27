@@ -256,8 +256,8 @@ static bool ft_emit_xadd_rm(uint32_t **out, const FastTemplateFields *fields,
                             target_ulong pc)
 {
     bool is64 = fields->kind == FT_XADD_RM64_R64;
-    bool is16 = fields->prefix2 == dt_X86_PREFIX_OPSIZE;
-    bool is8 = fields->opcode1 == 0xc0;
+    bool is16 = fields->kind == FT_XADD_RM16_R16;
+    bool is8 = fields->kind == FT_XADD_RM8_R8;
     int width = is64 ? 64 : is16 ? 16 : is8 ? 8 : 32;
     int src = ft_modrm_reg_index(fields);
     int addr;
@@ -866,12 +866,44 @@ static int ft_emit_cmpxchg_rm_template(const FastTemplateFields *fields, Transla
            (out - code) : 0;
 }
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+static int ft_emit_serial_cmpxchg_pair(const FastTemplateFields *fields,
+                                       target_ulong pc, uint32_t *code)
+{
+    uint32_t *out = code;
+    int addr;
+
+    if (!ft_emit_rmw_addr(&out, fields, pc, &addr, la_t4)) {
+        return 0;
+    }
+    ft_emit_store_env(&out, addr, offsetof(CPUX86State, tmparea[0]),
+                      FT_LA_OPCODE_ST_D);
+    ft_emit_li64(&out, la_t0, pc);
+    ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv), FT_LA_OPCODE_ST_D);
+    bool static_context = ft_emit_nofp_helper_prologue(&out);
+    ft_emit_cpu_env_ptr(&out, la_a0);
+    ft_emit_load_env(&out, la_a1, offsetof(CPUX86State, tmparea[0]),
+                     FT_LA_OPCODE_LD_D);
+    ft_emit_default_helper_call(&out, fields->kind == FT_CMPXCHG8B ?
+                                (void *)helper_latx_cmpxchg8b_unlocked :
+                                (void *)helper_latx_cmpxchg16b_unlocked,
+                                1u << 0, static_context);
+    ft_emit_nofp_helper_epilogue(&out, static_context);
+    return out - code;
+}
+#endif
+
 static int ft_emit_cmpxchg8b_template(const FastTemplateFields *fields,
                                       TranslationBlock *tb,
                                       target_ulong pc, uint32_t *code)
 {
     uint32_t *out = code;
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (tb && !(tb_cflags(tb) & CF_PARALLEL)) {
+        return ft_emit_serial_cmpxchg_pair(fields, pc, code);
+    }
+#endif
     (void)tb;
     return ft_emit_cmpxchg8b(&out, fields, pc) ? (out - code) : 0;
 }
@@ -882,6 +914,11 @@ static int ft_emit_cmpxchg16b_template(const FastTemplateFields *fields,
 {
     uint32_t *out = code;
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (tb && !(tb_cflags(tb) & CF_PARALLEL)) {
+        return ft_emit_serial_cmpxchg_pair(fields, pc, code);
+    }
+#endif
     (void)tb;
     return ft_emit_cmpxchg16b(&out, fields, pc) ? (out - code) : 0;
 }

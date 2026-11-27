@@ -1429,6 +1429,11 @@ static int ft_emit_xchg_template(const FastTemplateFields *fields, TranslationBl
     return (out - code);
 }
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+static bool ft_emit_unary_memory(uint32_t **out, const FastTemplateFields *fields,
+                                 target_ulong pc, int width);
+#endif
+
 static int ft_emit_not_template(const FastTemplateFields *fields, TranslationBlock *tb, target_ulong pc, uint32_t *code)
 {
     uint32_t *out = code;
@@ -1450,11 +1455,22 @@ static int ft_emit_not_template(const FastTemplateFields *fields, TranslationBlo
         int addr;
         int old;
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        if (ft_is_serial_lock(fields)) {
+            return ft_emit_unary_memory(&out, fields, pc, width) ? out - code : 0;
+        }
+#endif
         if (fields->modrm_mod == 3 ||
             !ft_emit_rmw_addr(&out, fields, pc, &addr, la_t4)) {
             return 0;
         }
         ft_preserve_cmpxchg_addr(&out, &addr);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        FT_LA_OR_EMIT(&out, la_t4, addr, la_zero);
+        FT_LA_ADDI_D_EMIT(&out, la_t2, la_zero, -1);
+        ft_emit_lock_update(&out, fields, width, FT_LOCK_XOR);
+        return out - code;
+#endif
         if (width == 32 || width == 64) {
             FT_LA_ADDI_D_EMIT(&out, la_t2, la_zero, -1);
             ft_emit_atomic_op(&out, fields,
@@ -1570,8 +1586,7 @@ static int ft_emit_not_template(const FastTemplateFields *fields, TranslationBlo
  * Keep the original value and effective address until the store succeeds. */
 static bool ft_emit_unary_memory(uint32_t **out,
                                  const FastTemplateFields *fields,
-                                 target_ulong pc, int width,
-                                 bool is_neg, bool is_inc)
+                                 target_ulong pc, int width)
 {
 #ifdef CONFIG_SOFTMMU
     const int input = la_a0, result = la_a1;
@@ -1580,6 +1595,8 @@ static bool ft_emit_unary_memory(uint32_t **out,
 #endif
     int addr, offset;
     uint32_t flag_op;
+    bool is_neg = fields->id == dt_X86_INS_NEG;
+    bool is_inc = fields->id == dt_X86_INS_INC;
 
     if (!ft_emit_rip_or_mem_addr(out, fields, pc, &addr)) {
         return false;
@@ -1596,7 +1613,10 @@ static bool ft_emit_unary_memory(uint32_t **out,
     case 64: FT_LA_LD_D_EMIT(out, input, addr, offset); break;
     default: return false;
     }
-    if (is_neg) {
+    if (fields->id == dt_X86_INS_NOT) {
+        FT_LA_NOR_EMIT(out, result, input, la_zero);
+        flag_op = 0;
+    } else if (is_neg) {
         ft_emit_raw(out, ft_gpr3(width == 64 ? FT_LA_OPCODE_SUB_D :
                                              FT_LA_OPCODE_SUB_W,
                                result, la_zero, input));
@@ -1635,14 +1655,15 @@ static int ft_emit_neg_template(const FastTemplateFields *fields, TranslationBlo
     int src;
 
 #if defined(QUICKTRANS_LATU) != defined(CONFIG_SOFTMMU)
-    if (fields->modrm_mod != 3 && fields->prefix0 != dt_X86_PREFIX_LOCK) {
+    if (fields->modrm_mod != 3 &&
+        (fields->prefix0 != dt_X86_PREFIX_LOCK || ft_is_serial_lock(fields))) {
         int width = fields->kind == FT_NEG_RM64 ? 64 :
                     fields->kind == FT_NEG_RM32 ? 32 :
                     fields->kind == FT_NEG_RM16 ? 16 :
                     fields->kind == FT_NEG_RM8 ? 8 : 0;
         if (!width || fields->modrm_reg != 3 ||
             ft_rex_w(fields) != (width == 64) ||
-            !ft_emit_unary_memory(&out, fields, pc, width, true, false)) {
+            !ft_emit_unary_memory(&out, fields, pc, width)) {
             return 0;
         }
         return out - code;
@@ -1674,6 +1695,15 @@ static int ft_emit_neg_template(const FastTemplateFields *fields, TranslationBlo
             return 0;
         }
         ft_preserve_cmpxchg_addr(&out, &addr);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        FT_LA_OR_EMIT(&out, la_t4, addr, la_zero);
+        FT_LA_OR_EMIT(&out, la_t2, la_zero, la_zero);
+        ft_emit_lock_update(&out, fields, width, FT_LOCK_ADD);
+        if (!fields->skip_flags) {
+            ft_emit_raw(&out, ft_gpr2(flag_op, la_zero, la_t3));
+        }
+        return out - code;
+#endif
         old = addr == la_t0 ? la_t3 : la_t0;
         if (width == 64) {
             FT_LA_LD_D_EMIT(&out, old, addr, 0);
@@ -1822,11 +1852,8 @@ static int ft_emit_inc_dec_template(const FastTemplateFields *fields, Translatio
             fields->modrm_reg != (is_inc ? 0 : 1)) {
             return 0;
         }
-        if (fields->prefix0 == dt_X86_PREFIX_LOCK) {
+        if (fields->prefix0 == dt_X86_PREFIX_LOCK && !ft_is_serial_lock(fields)) {
             int addr;
-            uint32_t atomic_op = is_64 ? FT_LA_OPCODE_AMADD_DB_D :
-                                 is_16 ? FT_LA_OPCODE_AMADD_DB_H :
-                                         FT_LA_OPCODE_AMADD_DB_W;
 
             if (fields->modrm_mod == 3 ||
                 !ft_emit_rmw_addr(&out, fields, pc, &addr, la_t4)) {
@@ -1834,7 +1861,16 @@ static int ft_emit_inc_dec_template(const FastTemplateFields *fields, Translatio
             }
             ft_preserve_cmpxchg_addr(&out, &addr);
             FT_LA_ADDI_D_EMIT(&out, la_t2, la_zero, is_inc ? 1 : -1);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+            FT_LA_OR_EMIT(&out, la_t4, addr, la_zero);
+            ft_emit_lock_update(&out, fields, is_64 ? 64 : is_16 ? 16 : 32, FT_LOCK_ADD);
+            FT_LA_OR_EMIT(&out, la_t1, la_t3, la_zero);
+#else
+            uint32_t atomic_op = is_64 ? FT_LA_OPCODE_AMADD_DB_D :
+                                 is_16 ? FT_LA_OPCODE_AMADD_DB_H :
+                                         FT_LA_OPCODE_AMADD_DB_W;
             ft_emit_atomic_op(&out, fields, atomic_op, la_t1, la_t2, addr);
+#endif
             if (!fields->skip_flags) {
                 ft_emit_raw(&out,
                             ft_gpr2(is_inc ?
@@ -1851,8 +1887,7 @@ static int ft_emit_inc_dec_template(const FastTemplateFields *fields, Translatio
 #if defined(QUICKTRANS_LATU) != defined(CONFIG_SOFTMMU)
         if (fields->modrm_mod != 3) {
             if (!ft_emit_unary_memory(&out, fields, pc,
-                                      is_64 ? 64 : is_16 ? 16 : 32,
-                                      false, is_inc)) {
+                                      is_64 ? 64 : is_16 ? 16 : 32)) {
                 return 0;
             }
             break;
@@ -1919,7 +1954,7 @@ static int ft_emit_inc_dec_template(const FastTemplateFields *fields, Translatio
             fields->modrm_reg != (is_inc ? 0 : 1)) {
             return 0;
         }
-        if (fields->prefix0 == dt_X86_PREFIX_LOCK) {
+        if (fields->prefix0 == dt_X86_PREFIX_LOCK && !ft_is_serial_lock(fields)) {
             int addr;
 
             if (fields->modrm_mod == 3 ||
@@ -1928,8 +1963,14 @@ static int ft_emit_inc_dec_template(const FastTemplateFields *fields, Translatio
             }
             ft_preserve_cmpxchg_addr(&out, &addr);
             FT_LA_ADDI_D_EMIT(&out, la_t2, la_zero, is_inc ? 1 : -1);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+            FT_LA_OR_EMIT(&out, la_t4, addr, la_zero);
+            ft_emit_lock_update(&out, fields, 8, FT_LOCK_ADD);
+            FT_LA_OR_EMIT(&out, la_t1, la_t3, la_zero);
+#else
             ft_emit_atomic_op(&out, fields, FT_LA_OPCODE_AMADD_DB_B,
                                la_t1, la_t2, addr);
+#endif
             if (!fields->skip_flags) {
                 ft_emit_raw(&out,
                             ft_gpr2(is_inc ? FT_LA_OPCODE_X86INC_B :
@@ -1940,7 +1981,7 @@ static int ft_emit_inc_dec_template(const FastTemplateFields *fields, Translatio
         }
 #if defined(QUICKTRANS_LATU) != defined(CONFIG_SOFTMMU)
         if (fields->modrm_mod != 3) {
-            if (!ft_emit_unary_memory(&out, fields, pc, 8, false, is_inc)) {
+            if (!ft_emit_unary_memory(&out, fields, pc, 8)) {
                 return 0;
             }
             break;

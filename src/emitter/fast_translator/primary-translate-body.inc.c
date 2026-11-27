@@ -83,7 +83,7 @@ retry_decode:
     unsigned int analysis_candidates = 0;
     bool x87_top_active = false;
     bool mmx_active = false;
-    const bool atomic_no_barrier = ft_atomic_use_no_db(env, tb);
+    const bool atomic_no_barrier G_GNUC_UNUSED = ft_atomic_use_no_db(env, tb);
     const uint8_t *host_start = NULL;
     bool debug_skip = ft_debug_skip_config()->enabled;
     bool debug_split = ft_debug_split_config()->enabled;
@@ -143,6 +143,9 @@ retry_decode:
         max_insns = TCG_MAX_INSNS;
     }
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (cpu_in_exclusive_context(env_cpu(env)) && (tb_cflags(tb) & CF_COUNT_MASK) == 1) {
+        max_insns = 1;
+    }
     /* An SS load inhibits interrupts only through the next instruction. */
     if (tb->flags & HF_INHIBIT_IRQ_MASK) {
         max_insns = 1;
@@ -300,7 +303,11 @@ retry_decode:
                 MIN((size_t)fields->size, sizeof(inst_cache)), fields->id,
                 tmpl->kind, icount);
         }
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        fields->atomic_no_barrier = ft_block_serial_rmw(tb, fields);
+#else
         fields->atomic_no_barrier = atomic_no_barrier;
+#endif
 #if defined(QUICKTRANS_LATU) || defined(CONFIG_SOFTMMU)
         /* POPF can enable TF inside this TB, after the entry check above. */
         if (fields->id == dt_X86_INS_POPF ||
