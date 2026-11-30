@@ -1756,12 +1756,26 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         break;
     }
     case FT_HELPER_INTO:
+    {
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        /* The trap return address is relative to this instruction. */
+        ft_emit_li64(&out, la_t0, pc);
+        ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv), FT_LA_ST_TARGET);
+        bool static_context = ft_emit_default_helper_prologue(&out, false);
+#else
         ft_emit_helper_prologue(&out);
+#endif
         ft_emit_cpu_env_ptr(&out, la_a0);
         FT_LA_ADDI_D_EMIT(&out, la_a1, la_zero, fields->size);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+        ft_emit_default_helper_call(&out, (void *)helper_into, 1u << 0, static_context);
+        ft_emit_default_helper_epilogue(&out, static_context, false);
+#else
         ft_emit_host_call(&out, (void *)helper_into, 1u << 0);
         ft_emit_helper_epilogue(&out);
+#endif
         break;
+    }
     case FT_LAR:
     case FT_LSL:
     {
@@ -2239,7 +2253,10 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
             }
             ft_emit_store_env(&out, la_a4, lsenv_offset_of_eflags(lsenv),
                               FT_LA_OPCODE_ST_W);
-            if (enable && !(tb->flags & HF_INHIBIT_IRQ_MASK)) {
+            if (!enable) {
+                return out - code;
+            }
+            if (!(tb->flags & HF_INHIBIT_IRQ_MASK)) {
                 ft_emit_load_env(&out, la_a4, ft_lsenv_offset_of_hflags(lsenv),
                                  FT_LA_OPCODE_LD_WU);
                 ft_emit_li64(&out, la_a5, HF_INHIBIT_IRQ_MASK);

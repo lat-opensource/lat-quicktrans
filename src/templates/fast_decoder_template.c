@@ -3239,6 +3239,10 @@ const FastTemplateDesc fast_templates[FT_KIND_COUNT] = {
         { 1, 0, 0, 0xcc, 0, 0, { 0xcc }, { 0xff },
           -1, -1, -1, 0, -1, 0, dt_X86_INS_INT3, FT_HELPER_INT3,
           FT_TM_NO_EXTRA_CONSTRAINTS },
+    [FT_HELPER_INTO] =
+        { 1, 0, 0, 0xce, 0, 0, { 0xce }, { 0xff },
+          -1, -1, -1, 0, -1, 0, dt_X86_INS_INTO, FT_HELPER_INTO,
+          FT_TM_NO_EXTRA_CONSTRAINTS },
     [FT_HELPER_IRET] =
         { 2, 0, dt_X86_PREFIX_OPSIZE, 0xcf, 0, 0,
           { 0x66, 0xcf }, { 0xff, 0xff }, -1, -1, -1, 0, -1, 0,

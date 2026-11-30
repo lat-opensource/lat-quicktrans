@@ -412,7 +412,7 @@ static int ft_emit_mov_segment_template(const FastTemplateFields *fields, Transl
         if (ft_lats_system_mov_continues(tb, fields)) {
             return out - code;
         }
-        if (seg == R_SS && !(tb->flags & HF_INHIBIT_IRQ_MASK)) {
+        if (seg == R_SS && inhibit_irq_hflags() && !(tb->flags & HF_INHIBIT_IRQ_MASK)) {
             ft_emit_load_env(&out, la_t0, ft_lsenv_offset_of_hflags(lsenv),
                              FT_LA_OPCODE_LD_WU);
             FT_LA_ORI_EMIT(&out, la_t0, la_t0, HF_INHIBIT_IRQ_MASK);
@@ -2271,6 +2271,11 @@ static int ft_emit_load_far_pointer_template(const FastTemplateFields *fields,
     FT_LA_LD_HU_EMIT(&out, la_a2, addr, off + width / 8);
     ft_emit_host_call(&out, (void *)helper_load_seg, 1u << 0);
     ft_emit_helper_epilogue(&out);
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (ft_lats_code16(tb)) {
+        return out - code;
+    }
+#endif
     ft_emit_li64(&out, la_t0, pc + fields->size);
     return ft_emit_helper_indirect_exit(&out, tb, code, la_t0, false);
 }
