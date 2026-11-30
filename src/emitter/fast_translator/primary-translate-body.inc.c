@@ -244,7 +244,7 @@ retry_decode:
 
         ft_apply_latu_legacy_policy(&decoded);
         tmpl = decoded.tmpl;
-        meta = ft_template_runtime_info(tmpl ? tmpl->kind : FT_UNSUPPORTED);
+        meta = ft_decoded_runtime_info(&decoded, tb);
         /* All classified helpers are primary-allowed; checked by
          * test-primary-helper-policy.py. Keep missing-template failure. */
         if (!tmpl) {
