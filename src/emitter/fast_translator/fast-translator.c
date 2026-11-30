@@ -1325,6 +1325,16 @@ static bool ft_lats_regular_mov_tb(const TranslationBlock *tb)
            (tb_cflags(tb) & CF_COUNT_MASK) != 1;
 }
 
+/* CLI and STI share the LATS CHECK_EXCP_CLI privilege test. */
+static bool ft_lats_can_update_if(const TranslationBlock *tb)
+{
+    if (!tb) {
+        return false;
+    }
+    unsigned iopl = (tb->flags & HF_IOPL_MASK) >> HF_IOPL_SHIFT;
+    return (tb->flags & HF_VM_MASK) ? iopl == 3 : (tb->flags & HF_CPL_MASK) <= iopl;
+}
+
 static bool ft_lats_code16(const TranslationBlock *tb)
 {
     return tb && !(tb->flags & (HF_CS32_MASK | HF_CS64_MASK));
@@ -1962,8 +1972,9 @@ static const FastTemplateRuntimeInfo *ft_decoded_runtime_info(FastDecodedFT *dec
         }
         break;
     case FT_HELPER_GPF:
-        if (tb && decoded->fields.id == dt_X86_INS_CLI &&
-            (tb->flags & (HF_CS64_MASK | HF_CPL_MASK)) == HF_CS64_MASK) {
+        if (ft_lats_can_update_if(tb) &&
+            (decoded->fields.id == dt_X86_INS_CLI ||
+             (decoded->fields.id == dt_X86_INS_STI && !inhibit_irq_hflags()))) {
             decoded->is_tb_ending = false;
             return &fallthrough;
         }
