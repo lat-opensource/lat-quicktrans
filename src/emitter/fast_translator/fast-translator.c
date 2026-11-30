@@ -1884,6 +1884,20 @@ static void ft_apply_latu_legacy_policy(FastDecodedFT *decoded)
 #endif
 }
 
+static const FastTemplateRuntimeInfo *ft_decoded_runtime_info(FastDecodedFT *decoded,
+                                                              TranslationBlock *tb)
+{
+    FastTemplateKind kind = decoded->tmpl ? decoded->tmpl->kind : FT_UNSUPPORTED;
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+    if (kind == FT_MOV_CR && ft_lats_cr8_read_continues(tb, &decoded->fields)) {
+        static const FastTemplateRuntimeInfo fallthrough;
+        decoded->is_tb_ending = false;
+        return &fallthrough;
+    }
+#endif
+    return ft_template_runtime_info(kind);
+}
+
 static bool latx_fast_translate_sample_for_bench_impl(CPUArchState *env,
                                           TranslationBlock *tb,
                                           const uint8_t *bytes,
@@ -1926,7 +1940,7 @@ static bool latx_fast_translate_sample_for_bench_impl(CPUArchState *env,
 
     ft_apply_latu_legacy_policy(&decoded);
     tmpl = decoded.tmpl;
-    meta = ft_template_runtime_info(tmpl ? tmpl->kind : FT_UNSUPPORTED);
+    meta = ft_decoded_runtime_info(&decoded, tb);
     if (!tmpl || (ft_template_is_helper(tmpl->kind) &&
                   !ft_template_primary_helper_allowed(tmpl->kind))) {
         return false;
@@ -4384,7 +4398,7 @@ bool latx_fast_decode_tb_for_tu_explore(CPUArchState *env,
 
         ft_apply_latu_legacy_policy(&decoded);
         tmpl = decoded.tmpl;
-        meta = ft_template_runtime_info(tmpl ? tmpl->kind : FT_UNSUPPORTED);
+        meta = ft_decoded_runtime_info(&decoded, tb);
         if (!tmpl || (ft_template_is_helper(tmpl->kind) &&
                       !ft_template_primary_helper_allowed(tmpl->kind))) {
             if (trace) {

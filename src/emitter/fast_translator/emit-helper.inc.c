@@ -287,6 +287,79 @@ static void ft_emit_interrupt_helper(uint32_t **out, target_ulong pc,
 }
 
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+static bool ft_lats_cr8_regular_tb(const TranslationBlock *tb)
+{
+    return tb && !(tb->flags & (HF_CPL_MASK | HF_GUEST_MASK | HF_TF_MASK |
+                                HF_INHIBIT_IRQ_MASK)) &&
+           !(tb_cflags(tb) & (CF_USE_ICOUNT | CF_SINGLE_STEP)) &&
+           (tb_cflags(tb) & CF_COUNT_MASK) != 1;
+}
+
+static bool ft_lats_cr8_read_continues(const TranslationBlock *tb,
+                                       const FastTemplateFields *fields)
+{
+    if (fields->opcode1 != 0x20 || !ft_lats_cr8_regular_tb(tb)) {
+        return false;
+    }
+    if (fields->prefix0 == dt_X86_PREFIX_LOCK) {
+        CPUX86State *env = lsenv->cpu_state;
+        return !ft_modrm_reg_index(fields) &&
+               (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_CR8LEG);
+    }
+    return ft_modrm_reg_index(fields) == 8;
+}
+
+/* Return the branch from the inline path to the common instruction exit.
+ * With SVM active the caller keeps the intercept and virtual TPR helpers. */
+static uint32_t *ft_emit_lats_cr8(uint32_t **out, int reg, bool write)
+{
+    const int apic = (int)offsetof(X86CPU, apic_state) - (int)offsetof(X86CPU, env);
+    const int requests = (int)offsetof(X86CPU, parent_obj.interrupt_request) -
+                         (int)offsetof(X86CPU, env);
+    FastBranchLabel helper = { 0 };
+    FastBranchFixup no_apic, virtual_tpr, virtual_irq, stale_irq, pending;
+    uint32_t *done;
+
+    ft_emit_load_env(out, la_a5, apic, FT_LA_OPCODE_LD_D);
+    ft_emit_branch_placeholder(out, &no_apic, FT_BRANCH_BEQ, la_a5, la_zero, &helper);
+    ft_emit_load_env(out, la_a5, offsetof(CPUX86State, hflags2), FT_LA_OPCODE_LD_WU);
+    FT_LA_ANDI_EMIT(out, la_a5, la_a5, HF2_VINTR_MASK);
+    ft_emit_branch_placeholder(out, &virtual_tpr, FT_BRANCH_BNE, la_a5, la_zero, &helper);
+
+    if (write) {
+        ft_emit_load_env(out, la_a6, offsetof(CPUX86State, int_ctl), FT_LA_OPCODE_LD_WU);
+        FT_LA_ANDI_EMIT(out, la_a5, la_a6, V_IRQ_MASK);
+        ft_emit_branch_placeholder(out, &virtual_irq, FT_BRANCH_BNE, la_a5, la_zero, &helper);
+        ft_emit_load_env(out, la_a5, requests, FT_LA_OPCODE_LD_WU);
+        FT_LA_ANDI_EMIT(out, la_a5, la_a5, CPU_INTERRUPT_VIRQ);
+        ft_emit_branch_placeholder(out, &stale_irq, FT_BRANCH_BNE, la_a5, la_zero, &helper);
+
+        FT_LA_SLLI_D_EMIT(out, la_a5, reg, 4);
+        ft_emit_store_env(out, la_a5, lsenv_offset_of_tpr(lsenv), FT_LA_OPCODE_ST_B);
+        /* Publish the priority before checking for a concurrent IRQ. Let
+         * the APIC helper arbitrate any pending vector and request TB exit. */
+        FT_LA_DBAR_EMIT(out, 0);
+        ft_emit_load_env(out, la_a5, lsenv_offset_of_irrv(lsenv), FT_LA_OPCODE_LD_W);
+        ft_emit_branch_placeholder(out, &pending, FT_BRANCH_BGE, la_a5, la_zero, &helper);
+        FT_LA_BSTRINS_D_EMIT(out, la_a6, reg, 3, 0);
+        ft_emit_store_env(out, la_a6, offsetof(CPUX86State, int_ctl), FT_LA_OPCODE_ST_W);
+    } else {
+        ft_emit_load_env(out, reg, lsenv_offset_of_tpr(lsenv), FT_LA_OPCODE_LD_BU);
+        FT_LA_SRLI_D_EMIT(out, reg, reg, 4);
+    }
+    done = *out;
+    FT_LA_B_EMIT(out, 0);
+    ft_bind_branch_label(&helper, *out);
+    ft_resolve_branch_fixup(&no_apic);
+    ft_resolve_branch_fixup(&virtual_tpr);
+    if (write) {
+        ft_resolve_branch_fixup(&virtual_irq);
+        ft_resolve_branch_fixup(&stale_irq);
+        ft_resolve_branch_fixup(&pending);
+    }
+    return done;
+}
+
 static void ft_emit_system_dmw_ptr(uint32_t **out, int reg)
 {
     if (hamt_enabled() && hamt_mode_dmw()) {
@@ -1169,6 +1242,7 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         bool write = fields->opcode1 == 0x22;
         int cr = ft_modrm_reg_index(fields);
         int reg = ft_modrm_rm_index(fields);
+        uint32_t *inline_done = NULL;
         if (!tb) {
             return 0;
         }
@@ -1187,6 +1261,12 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         if (tb->flags & HF_CPL_MASK) {
             ft_emit_raise_exception(&out, pc, EXCP0D_GPF);
             break;
+        }
+        if (cr == 8) {
+            ft_emit_io_can_do(&out, tb, true);
+        }
+        if (cr == 8 && !(tb->flags & HF_GUEST_MASK)) {
+            inline_done = ft_emit_lats_cr8(&out, ft_gpr(reg), write);
         }
         ft_emit_li64(&out, la_t0, pc);
         ft_emit_store_env(&out, la_t0, lsenv_offset_of_eip(lsenv), FT_LA_OPCODE_ST_D);
@@ -1214,6 +1294,21 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
                 FT_LA_OR_EMIT(&out, ft_gpr(reg), la_a0, la_zero);
             } else {
                 FT_LA_BSTRPICK_D_EMIT(&out, ft_gpr(reg), la_a0, 31, 0);
+            }
+        }
+        if (inline_done) {
+            ft_patch_branch_to(inline_done, FT_BRANCH_B, la_zero, la_zero, out);
+        }
+        if (cr == 8) {
+            ft_emit_io_can_do(&out, tb, false);
+            if (!write && ft_lats_cr8_read_continues(tb, fields)) {
+                return out - code;
+            }
+            if (write && ft_lats_cr8_regular_tb(tb) &&
+                !(tb_cflags(tb) & CF_NO_GOTO_TB) && lsenv->tr_data->can_link) {
+                ft_emit_lats_direct_link_exit(tb, &out, 0, pc + fields->size,
+                                              la_a4, true);
+                return out - code;
             }
         }
         ft_emit_li64(&out, la_t0, pc + fields->size);

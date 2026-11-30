@@ -330,7 +330,7 @@ static void ft_emit_lats_page_check(TranslationBlock *tb, uint32_t **out,
 static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
                                           uint32_t **out, int succ_id,
                                           target_ulong target,
-                                          int scratch_reg)
+                                          int scratch_reg, bool force_irq_check)
 {
     uintptr_t off;
     ADDR cs_target = ft_context_switch_retn_target(succ_id);
@@ -361,7 +361,7 @@ static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
               !option_aot_save && !ft_tu_mode_enabled() &&
               !(tb->bool_flags & (IS_AOT_TB | IS_TU_TB));
 #endif
-    bool check_interrupt = !latxs_check_interrupt_at_block_end() ||
+    bool check_interrupt = force_irq_check || !latxs_check_interrupt_at_block_end() ||
                            target <= tb->pc ||
                            (!(tb->flags & HF_CPL_MASK) && succ_id == 1);
     if (!lsenv->tr_data->can_link || ((cross_page || near_end) && !checked)) {
@@ -600,10 +600,10 @@ static int ft_emit_jcc_exit_or_self_loop(TranslationBlock *tb, uint32_t *code,
     }
 
     taken_branch = (*out)++;
-    ft_emit_lats_direct_link_exit(tb, out, 0, next, la_a4);
+    ft_emit_lats_direct_link_exit(tb, out, 0, next, la_a4, false);
     *taken_branch = ft_jcc_branch(tb, fields, lhs, rhs, taken_if_equal,
                                   *out - taken_branch);
-    ft_emit_lats_direct_link_exit(tb, out, 1, target, la_a4);
+    ft_emit_lats_direct_link_exit(tb, out, 1, target, la_a4, false);
     return *out - code;
 #endif
 }
@@ -1320,7 +1320,7 @@ static int ft_emit_direct_link_exit(TranslationBlock *tb, uint32_t **out,
                                     context_switch_native_to_bt_ret_id_0,
                           scratch_reg);
 #else
-    ft_emit_lats_direct_link_exit(tb, out, succ_id, exit_target, scratch_reg);
+    ft_emit_lats_direct_link_exit(tb, out, succ_id, exit_target, scratch_reg, false);
 #endif
     return *out - start;
 }
