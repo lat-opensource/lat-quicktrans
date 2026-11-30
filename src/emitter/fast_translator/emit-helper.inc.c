@@ -2237,12 +2237,9 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
             FT_LA_BREAK_EMIT(&out, 0);
             return out - code;
         }
-        if (tb && (tb->flags & (HF_CS64_MASK | HF_CPL_MASK)) == HF_CS64_MASK &&
+        if (ft_lats_can_update_if(tb) &&
             (fields->id == dt_X86_INS_CLI || fields->id == dt_X86_INS_STI)) {
             bool enable = fields->id == dt_X86_INS_STI;
-            if (enable && !inhibit_irq_hflags()) {
-                return 0;
-            }
             ft_emit_load_env(&out, la_a4, lsenv_offset_of_eflags(lsenv),
                              FT_LA_OPCODE_LD_WU);
             if (enable) {
@@ -2253,7 +2250,7 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
             }
             ft_emit_store_env(&out, la_a4, lsenv_offset_of_eflags(lsenv),
                               FT_LA_OPCODE_ST_W);
-            if (!enable) {
+            if (!enable || !inhibit_irq_hflags()) {
                 return out - code;
             }
             if (!(tb->flags & HF_INHIBIT_IRQ_MASK)) {
