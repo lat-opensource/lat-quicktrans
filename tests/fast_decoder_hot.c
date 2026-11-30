@@ -475,9 +475,9 @@ static void test_legacy_32bit_instructions(void)
         }
         CHECK(matched, "legacy 32-bit instruction must decode");
         if (cases[i].kind == FT_LDS || cases[i].kind == FT_LES ||
-            cases[i].kind == FT_LSS) {
+            cases[i].kind == FT_LSS || cases[i].kind == FT_HELPER_INTO) {
             CHECK(decoded.tmpl->kind == cases[i].kind,
-                  "far pointer descriptor must preserve terminal metadata");
+                  "descriptor must preserve block and flag metadata");
         }
         CHECK(decoded.fields.kind == cases[i].kind,
               "legacy 32-bit instruction selected wrong template");

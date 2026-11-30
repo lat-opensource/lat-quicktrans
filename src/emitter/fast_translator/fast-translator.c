@@ -1325,6 +1325,11 @@ static bool ft_lats_regular_mov_tb(const TranslationBlock *tb)
            (tb_cflags(tb) & CF_COUNT_MASK) != 1;
 }
 
+static bool ft_lats_code16(const TranslationBlock *tb)
+{
+    return tb && !(tb->flags & (HF_CS32_MASK | HF_CS64_MASK));
+}
+
 static bool ft_lats_system_mov_continues(const TranslationBlock *tb,
                                         const FastTemplateFields *fields)
 {
@@ -1332,8 +1337,21 @@ static bool ft_lats_system_mov_continues(const TranslationBlock *tb,
         return false;
     }
     if (fields->kind == FT_MOV_SEG_RM) {
-        return (fields->reg == R_FS || fields->reg == R_GS) &&
-               (tb->flags & HF_PE_MASK) && !(tb->flags & HF_VM_MASK);
+        if (!(tb->flags & HF_PE_MASK) || (tb->flags & HF_VM_MASK)) {
+            return false;
+        }
+        switch (fields->reg) {
+        case R_FS:
+        case R_GS:
+            return true;
+        case R_DS:
+        case R_ES:
+            return ft_lats_code16(tb);
+        case R_SS:
+            return !inhibit_irq_hflags();
+        default:
+            return false;
+        }
     }
     if (fields->kind != FT_MOV_CR || fields->opcode1 != 0x20 ||
         (tb->flags & HF_CPL_MASK)) {
@@ -1921,11 +1939,37 @@ static const FastTemplateRuntimeInfo *ft_decoded_runtime_info(FastDecodedFT *dec
 {
     FastTemplateKind kind = decoded->tmpl ? decoded->tmpl->kind : FT_UNSUPPORTED;
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
-    if ((kind == FT_MOV_CR || kind == FT_MOV_SEG_RM) &&
-        ft_lats_system_mov_continues(tb, &decoded->fields)) {
-        static const FastTemplateRuntimeInfo fallthrough;
+    static const FastTemplateRuntimeInfo fallthrough;
+    switch (kind) {
+    case FT_HELPER_FRSTOR:
+    case FT_HELPER_FLDENV:
+    case FT_HELPER_INTO:
+        /* Keep the x87 TOP and overflow-flag metadata for these helpers. */
+        decoded->is_tb_ending = false;
+        break;
+    case FT_MOV_CR:
+    case FT_MOV_SEG_RM:
+        if (!ft_lats_system_mov_continues(tb, &decoded->fields)) {
+            break;
+        }
         decoded->is_tb_ending = false;
         return &fallthrough;
+    case FT_LDS:
+    case FT_LES:
+        if (ft_lats_code16(tb)) {
+            decoded->is_tb_ending = false;
+            return &fallthrough;
+        }
+        break;
+    case FT_HELPER_GPF:
+        if (tb && decoded->fields.id == dt_X86_INS_CLI &&
+            (tb->flags & (HF_CS64_MASK | HF_CPL_MASK)) == HF_CS64_MASK) {
+            decoded->is_tb_ending = false;
+            return &fallthrough;
+        }
+        break;
+    default:
+        break;
     }
 #endif
     return ft_template_runtime_info(kind);
