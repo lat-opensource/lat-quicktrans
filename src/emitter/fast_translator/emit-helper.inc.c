@@ -287,28 +287,6 @@ static void ft_emit_interrupt_helper(uint32_t **out, target_ulong pc,
 }
 
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
-static bool ft_lats_cr8_regular_tb(const TranslationBlock *tb)
-{
-    return tb && !(tb->flags & (HF_CPL_MASK | HF_GUEST_MASK | HF_TF_MASK |
-                                HF_INHIBIT_IRQ_MASK)) &&
-           !(tb_cflags(tb) & (CF_USE_ICOUNT | CF_SINGLE_STEP)) &&
-           (tb_cflags(tb) & CF_COUNT_MASK) != 1;
-}
-
-static bool ft_lats_cr8_read_continues(const TranslationBlock *tb,
-                                       const FastTemplateFields *fields)
-{
-    if (fields->opcode1 != 0x20 || !ft_lats_cr8_regular_tb(tb)) {
-        return false;
-    }
-    if (fields->prefix0 == dt_X86_PREFIX_LOCK) {
-        CPUX86State *env = lsenv->cpu_state;
-        return !ft_modrm_reg_index(fields) &&
-               (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_CR8LEG);
-    }
-    return ft_modrm_reg_index(fields) == 8;
-}
-
 /* Return the branch from the inline path to the common instruction exit.
  * With SVM active the caller keeps the intercept and virtual TPR helpers. */
 static uint32_t *ft_emit_lats_cr8(uint32_t **out, int reg, bool write)
@@ -1301,15 +1279,15 @@ static int ft_emit_helper_template(const FastTemplateFields *fields, Translation
         }
         if (cr == 8) {
             ft_emit_io_can_do(&out, tb, false);
-            if (!write && ft_lats_cr8_read_continues(tb, fields)) {
-                return out - code;
-            }
-            if (write && ft_lats_cr8_regular_tb(tb) &&
+            if (write && !(tb->flags & HF_GUEST_MASK) && ft_lats_regular_mov_tb(tb) &&
                 !(tb_cflags(tb) & CF_NO_GOTO_TB) && lsenv->tr_data->can_link) {
                 ft_emit_lats_direct_link_exit(tb, &out, 0, pc + fields->size,
                                               la_a4, true);
                 return out - code;
             }
+        }
+        if (ft_lats_system_mov_continues(tb, fields)) {
+            return out - code;
         }
         ft_emit_li64(&out, la_t0, pc + fields->size);
         ft_emit_tu_indirect_dispatch_exit(tb, &out, la_t0, la_t1);
