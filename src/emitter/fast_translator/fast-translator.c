@@ -1317,6 +1317,38 @@ static int ft_pattern_cc(const FastTemplateFields *f)
 
 #include "emit-atomic-div.inc.c"
 
+#if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
+static bool ft_lats_regular_mov_tb(const TranslationBlock *tb)
+{
+    return tb && !(tb->flags & (HF_TF_MASK | HF_INHIBIT_IRQ_MASK)) &&
+           !(tb_cflags(tb) & (CF_USE_ICOUNT | CF_SINGLE_STEP)) &&
+           (tb_cflags(tb) & CF_COUNT_MASK) != 1;
+}
+
+static bool ft_lats_system_mov_continues(const TranslationBlock *tb,
+                                        const FastTemplateFields *fields)
+{
+    if (!ft_lats_regular_mov_tb(tb)) {
+        return false;
+    }
+    if (fields->kind == FT_MOV_SEG_RM) {
+        return (fields->reg == R_FS || fields->reg == R_GS) &&
+               (tb->flags & HF_PE_MASK) && !(tb->flags & HF_VM_MASK);
+    }
+    if (fields->kind != FT_MOV_CR || fields->opcode1 != 0x20 ||
+        (tb->flags & HF_CPL_MASK)) {
+        return false;
+    }
+    int cr = ft_modrm_reg_index(fields);
+    if (fields->prefix0 == dt_X86_PREFIX_LOCK) {
+        CPUX86State *env = lsenv->cpu_state;
+        return !(tb->flags & HF_GUEST_MASK) && cr == 0 &&
+               (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_CR8LEG);
+    }
+    return cr == 0 || cr == 2 || cr == 3 || cr == 4 || cr == 8;
+}
+#endif
+
 #include "emit-gpr.inc.c"
 #include "emit-shift.inc.c"
 #include "emit-stack.inc.c"
@@ -1889,7 +1921,8 @@ static const FastTemplateRuntimeInfo *ft_decoded_runtime_info(FastDecodedFT *dec
 {
     FastTemplateKind kind = decoded->tmpl ? decoded->tmpl->kind : FT_UNSUPPORTED;
 #if defined(CONFIG_SOFTMMU) && !defined(QUICKTRANS_LATU)
-    if (kind == FT_MOV_CR && ft_lats_cr8_read_continues(tb, &decoded->fields)) {
+    if ((kind == FT_MOV_CR || kind == FT_MOV_SEG_RM) &&
+        ft_lats_system_mov_continues(tb, &decoded->fields)) {
         static const FastTemplateRuntimeInfo fallthrough;
         decoded->is_tb_ending = false;
         return &fallthrough;

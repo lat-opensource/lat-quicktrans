@@ -409,6 +409,9 @@ static int ft_emit_mov_segment_template(const FastTemplateFields *fields, Transl
                          FT_LA_OPCODE_LD_D);
         ft_emit_default_helper_call(&out, (void *)helper_load_seg, 1u << 0, static_context);
         ft_emit_nofp_helper_epilogue(&out, static_context);
+        if (ft_lats_system_mov_continues(tb, fields)) {
+            return out - code;
+        }
         if (seg == R_SS && !(tb->flags & HF_INHIBIT_IRQ_MASK)) {
             ft_emit_load_env(&out, la_t0, ft_lsenv_offset_of_hflags(lsenv),
                              FT_LA_OPCODE_LD_WU);
