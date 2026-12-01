@@ -124,6 +124,9 @@ bool latx_fast_translate_sample_for_bench(CPUArchState *env,
 #include "accel/tcg/tb-hash.h"
 #include "latx-intb-sys.h"
 #include "latx-sys-hamt.h"
+#ifdef QUICKTRANS_LATS_SPLIT_TB_ABI
+#include "sys-aot.h"
+#endif
 #include "host/cpuinfo.h"
 #include "exec/exec-all.h"
 #endif

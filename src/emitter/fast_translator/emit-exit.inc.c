@@ -355,10 +355,14 @@ static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
     bool checked = false;
 #if defined(QUICKTRANS_LATS_SPLIT_TB_ABI)
     unsigned cpl = tb->flags & HF_CPL_MASK;
+    /* AOT skips kernel Quicktrans blocks and regenerates user TU code.
+     * Keep the checked exits in runtime code, outside AOT translation. */
+    bool runtime_exit = !option_aot_save ||
+                        (!in_aot_translate && (cpl == 0 || aot_tu_enabled()));
     checked = (cross_page || near_end) && (cpl == 0 || cpl == 3) &&
               (tb->flags & HF_CS64_MASK) && option_fast_itlb &&
               (!cross_page || cp_check()) && (!near_end || cp_tb_check()) &&
-              !option_aot_save && !ft_tu_mode_enabled() &&
+              runtime_exit && !ft_tu_mode_enabled() &&
               !(tb->bool_flags & (IS_AOT_TB | IS_TU_TB));
 #endif
     bool check_interrupt = force_irq_check || !latxs_check_interrupt_at_block_end() ||
